@@ -11,48 +11,33 @@ impl Simulator {
         &self,
         hier: &HierarchicalIdentifier,
         expr: &Expression,
+        name: &str,
+        in_frame: bool,
+        task_string: Option<bool>,
     ) -> bool {
         if hier.path.len() != 1 {
             return self.get_expr_type_name(expr).is_some_and(|t| t == "string");
         }
-        let name = self.resolve_hier_name(hier);
         let is_string = |t: Option<&String>| t.is_some_and(|t| t == "string");
-        if self.fe_trusted_types.contains(&*name) {
-            if let Some(t) = self.var_typedef_types.get(&*name) {
+        if self.fe_trusted_types.contains(name) {
+            if let Some(t) = self.var_typedef_types.get(name) {
                 return t == "string";
             }
         }
         // The first source that answers decides, in `get_expr_type_name`'s
         // order.
-        let in_any_frame = self
-            .method_local_base
-            .last()
-            .map(|&base| {
-                self.local_stack
-                    .get(base..)
-                    .unwrap_or(&[])
-                    .iter()
-                    .rev()
-                    .any(|m| m.contains_key(&*name))
-            })
-            .unwrap_or_else(|| {
-                self.local_stack
-                    .iter()
-                    .rev()
-                    .any(|m| m.contains_key(&*name))
-            });
-        if in_any_frame {
-            if let Some(flag) = self.task_frame_string_flag(name.as_ref()) {
+        if in_frame {
+            if let Some(flag) = task_string {
                 return flag;
             }
-            if let Some(t) = self.var_class_types.get(&*name) {
+            if let Some(t) = self.var_class_types.get(name) {
                 return t == "string";
             }
-            if let Some(t) = self.var_typedef_types.get(&*name) {
+            if let Some(t) = self.var_typedef_types.get(name) {
                 return t == "string";
             }
             if !self.method_local_base.is_empty() {
-                return self.string_signals.contains(name.as_ref());
+                return self.string_signals.contains(name);
             }
         } else {
             let active_cls = self
@@ -64,25 +49,25 @@ impl Simulator {
                 .map(|i| i.class_name.as_str())
                 .or_else(|| self.class_context_stack.last().and_then(|c| c.as_deref()));
             if let Some(cls) = active_cls {
-                if self.class_declares_property(cls, name.as_ref()) {
+                if self.class_declares_property(cls, name) {
                     return self
                         .class_string_props_of(cls)
                         .iter()
-                        .any(|p| p == name.as_ref());
+                        .any(|p| p == name);
                 }
             }
         }
         if let Some(t) = self
             .signal_name_to_id
-            .get(name.as_ref())
+            .get(name)
             .and_then(|id| self.signal_type_names.get(id))
         {
             return t == "string";
         }
         if self.class_context_stack.last().is_none() {
-            return is_string(self.var_class_types.get(&*name))
-                || (!self.var_class_types.contains_key(&*name)
-                    && is_string(self.var_typedef_types.get(&*name)));
+            return is_string(self.var_class_types.get(name))
+                || (!self.var_class_types.contains_key(name)
+                    && is_string(self.var_typedef_types.get(name)));
         }
         false
     }
@@ -559,8 +544,11 @@ impl Simulator {
             // by BARE name and shared by every process, so an unrelated task
             // suspended with a same-named local of another class decided this
             // name's type and `$typename` reported that class (issue #239).
+            // A property reached through a handle (`h.p`) is not the handle:
+            // the first segment names the variable only for a bare name.
             let bname = &hier.path[0].name.name;
-            for key in [&*name, bname.as_str()] {
+            let bare = hier.path.len() == 1;
+            for key in [&*name, bname.as_str()].into_iter().take(1 + bare as usize) {
                 if let Some(base) = self.local_class_type_of(key) {
                     let ta = self.var_type_args.get(key).cloned().unwrap_or_default();
                     return Some((base, ta));
@@ -570,7 +558,7 @@ impl Simulator {
                 let ta = self.var_type_args.get(&*name).cloned().unwrap_or_default();
                 return Some((base.clone(), ta));
             }
-            if let Some(base) = self.var_class_types.get(bname) {
+            if bare && let Some(base) = self.var_class_types.get(bname) {
                 let ta = self.var_type_args.get(bname).cloned().unwrap_or_default();
                 return Some((base.clone(), ta));
             }
@@ -781,6 +769,78 @@ impl Simulator {
             }
         }
         Some(self.class_spec_typename(&cls, None))
+    }
+
+    /// §20.6.1, §8.25: `$typename` of a class property declared with a
+    /// specialization (`drv_c #(W) p;` in a `holder_c #(16)` object) names
+    /// that specialization, a value argument that is a parameter of the
+    /// holder read in the holder object's own specialization. `None` for any
+    /// other operand.
+    pub(super) fn prop_decl_class_typename(&mut self, arg: &Expression) -> Option<String> {
+        if !matches!(arg.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
+            return None;
+        }
+        let (handle, prop) = self.class_prop_receiver(arg)?;
+        let cd = self.class_prop_declarer(handle, &prop)?;
+        let DataType::TypeReference {
+            name, type_args, ..
+        } = cd.property_types.get(&prop)?
+        else {
+            return None;
+        };
+        let base = name.name.name.clone();
+        if type_args.is_empty() || name.has_scope() || !self.module.classes.contains_key(&base) {
+            return None;
+        }
+        let saved = self.seed_callee_spec_from_instance(handle, &cd.name);
+        self.this_stack.push(Some(handle));
+        self.class_context_stack.push(Some(cd.name.clone()));
+        let args: Vec<Expression> = type_args
+            .iter()
+            .map(|a| self.typename_param_arg(a, &cd.param_order))
+            .collect();
+        self.class_context_stack.pop();
+        self.this_stack.pop();
+        self.restore_spec_pooled(saved);
+        Some(self.format_class_typename(&base, &args))
+    }
+
+    /// The specialization argument `a`, with a bare name of one of `params`
+    /// (the holder's value parameters) replaced by its current value.
+    fn typename_param_arg(&mut self, a: &Expression, params: &[String]) -> Expression {
+        match &a.kind {
+            ExprKind::NamedArg {
+                name,
+                expr: Some(x),
+            } => Expression::new(
+                ExprKind::NamedArg {
+                    name: name.clone(),
+                    expr: Some(Box::new(self.typename_param_arg(x, params))),
+                },
+                a.span,
+            ),
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && params.contains(&h.path[0].name.name) =>
+            {
+                let v = self.eval_expr(a);
+                match (v.has_xz(), v.to_i64()) {
+                    (false, Some(n)) if n >= 0 => Expression::new(
+                        ExprKind::Number(NumberLiteral::Integer {
+                            size: None,
+                            signed: false,
+                            base: NumberBase::Decimal,
+                            value: n.to_string(),
+                            cached_val: crate::ast::cache::LiteralCache::new(None),
+                        }),
+                        a.span,
+                    ),
+                    _ => a.clone(),
+                }
+            }
+            _ => a.clone(),
+        }
     }
 
     /// Format a single specialization argument (a type or a value).

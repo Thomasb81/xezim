@@ -3,6 +3,33 @@
 use super::*;
 
 impl Simulator {
+    /// §8.4, §7.4.5: select the storage for a multidimensional array of
+    /// either an object or a module. A bare leaf produced by hierarchical
+    /// name lookup is only a fallback for an explicit receiver.
+    pub(super) fn multidim_array_store<'h>(
+        &mut self,
+        hier: &'h HierarchicalIdentifier,
+        base: &Expression,
+        has_shape: impl Fn(&Self, &str) -> bool,
+    ) -> std::borrow::Cow<'h, str> {
+        let name = self.resolve_hier_name(hier);
+        let bare_leaf = hier.path.last().is_some_and(|seg| {
+            seg.selects.is_empty() && seg.name.name == name.as_ref()
+        });
+        if hier.path.len() >= 2 {
+            if (!has_shape(self, &name) || (bare_leaf && !self.no_class_objects()))
+                && let Some(scoped) = self.expr_assoc_name(base)
+            {
+                return scoped.into();
+            }
+        } else if (bare_leaf || !has_shape(self, &name))
+            && let Some(scoped) = self.instance_assoc_member(&name)
+        {
+            return scoped.into();
+        }
+        name
+    }
+
     pub(super) fn class_static_set(&mut self, start_class: &str, prop: &str, val: Value) -> bool {
         if let Some(key) = self.static_prop_key(start_class, prop) {
             let val = self.fit_static_cell(&key, prop, val);
@@ -135,10 +162,22 @@ impl Simulator {
     /// base's copy; an inherited-only member resolves to the base's key, so
     /// every subclass shares the ONE store §8.9 prescribes).
     pub(super) fn static_fixed_key_in(&self, class_name: &str, member: &str) -> Option<String> {
+        self.static_fixed_key_in_spec(class_name, member, None)
+    }
+
+    pub(super) fn static_fixed_key_in_spec(
+        &self,
+        class_name: &str,
+        member: &str,
+        spec: Option<&(String, String)>,
+    ) -> Option<String> {
         let mut cur: Option<&str> = Some(class_name);
         while let Some(cn) = cur {
             let cd = self.module.classes.get(cn)?;
             if cd.static_fixed_arrays.iter().any(|(n, ..)| n == member) {
+                if self.class_is_parameterized(cn) {
+                    return self.static_prop_key_spec(cn, member, spec);
+                }
                 return Some(format!("{}::{}", cn, member));
             }
             cur = cd.extends.as_deref();
@@ -251,7 +290,7 @@ impl Simulator {
     /// be clobbered by a nested `int m` (§6.21/§23.8). Outside any frame
     /// (process scope) it is a plain removal, as before.
     pub(super) fn forget_string_flag(&mut self, name: &str) {
-        if self.string_signals.remove(name) {
+        if class_metadata!(self.string_signals, remove(name)) {
             if let Some(log) = self.string_signals_removed.last_mut() {
                 log.push(name.to_string());
             }
@@ -448,13 +487,21 @@ impl Simulator {
         if self.task_string_formals.is_empty() {
             return None;
         }
+        let i = self.frame_index_in_method(name)?;
+        self.task_frame_string_flag_at(i, name)
+    }
+
+    pub(super) fn frame_index_in_method(&self, name: &str) -> Option<usize> {
         let base = self.method_local_base.last().copied().unwrap_or(0);
         let rel = self
             .local_stack
             .get(base..)?
             .iter()
             .rposition(|f| f.contains_key(name))?;
-        let i = base + rel;
+        Some(base + rel)
+    }
+
+    pub(super) fn task_frame_string_flag_at(&self, i: usize, name: &str) -> Option<bool> {
         let fgen = *self.local_gen_stack.get(i)?;
         let entry = self
             .task_string_formals
@@ -732,6 +779,9 @@ impl Simulator {
     }
 
     pub(super) fn instance_assoc_member(&self, name: &str) -> Option<String> {
+        if self.module.classes.is_empty() {
+            return None;
+        }
         // §8.9: `Cls::member` / flattened `Cls.member` spellings of a static
         // fixed array resolve to the declaring class's store BEFORE the
         // dotted-name guard below can reject them.
@@ -815,11 +865,9 @@ impl Simulator {
         // Borrowed walk: the owned form allocated the start class name and
         // one String per ancestor level, on a path that runs 22.3M times on
         // an axi4Lite UVM run.
-        let ctx: &str = self
-            .heap
-            .get(handle)
-            .and_then(|x| x.as_ref())
-            .map(|i| i.class_name.as_str())?;
+        let inst = self.heap.get(handle).and_then(|x| x.as_ref())?;
+        let ctx: &str = inst.class_name.as_str();
+        let inst_spec = inst.spec.as_ref();
         // Per-(class, name) verdict: every step below except a type-parameter
         // binding depends on the class tables only.
         loop {
@@ -831,19 +879,23 @@ impl Simulator {
                             return Some(Self::handle_member_key(handle, name));
                         }
                         MemberCollKind::Coll(Some(owner)) => {
+                            if self.class_is_parameterized(owner) {
+                                return Some(
+                                    self.static_fixed_key_in_spec(owner, name, inst_spec)
+                                        .unwrap_or_else(|| format!("{}::{}", owner, name)),
+                                );
+                            }
                             return Some(format!("{}::{}", owner, name));
                         }
                         MemberCollKind::StaticColl => {
-                            return Some(self.spec_static_coll_key_in_class(name, ctx));
+                            return Some(self.spec_static_coll_key_in_class_with(
+                                name, ctx, inst_spec,
+                            ));
                         }
                         MemberCollKind::Plain { raws, unbound } => {
                             let bound = !raws.is_empty()
-                                && self.heap.get(handle).and_then(|o| o.as_ref()).is_some_and(
-                                    |i| {
-                                        !i.type_bindings.is_empty()
-                                            && raws.iter().any(|r| i.type_bindings.contains_key(r))
-                                    },
-                                );
+                                && !inst.type_bindings.is_empty()
+                                && raws.iter().any(|r| inst.type_bindings.contains_key(r));
                             if !bound {
                                 return unbound.then(|| Self::handle_member_key(handle, name));
                             }
@@ -869,6 +921,9 @@ impl Simulator {
         if let Some(kind) = self.class_coll_lookup(ctx, name) {
             return Some(match kind {
                 None => Self::handle_member_key(handle, name),
+                Some(owner) if self.class_is_parameterized(&owner) => self
+                    .static_fixed_key_in_spec(&owner, name, inst_spec)
+                    .unwrap_or_else(|| format!("{}::{}", owner, name)),
                 Some(owner) => format!("{}::{}", owner, name),
             });
         }
@@ -882,7 +937,7 @@ impl Simulator {
         // and `exists` is false — uvm_config_db's `m_waiters` waiter map broke
         // exactly this way. Uses the runtime class of `this` as the concrete ctx.
         if self.collection_is_static_in(ctx, name) {
-            return Some(self.spec_static_coll_key_in_class(name, ctx));
+            return Some(self.spec_static_coll_key_in_class_with(name, ctx, inst_spec));
         }
         // Miss: only the per-instance type-binding case can still match.
         if self
@@ -1066,7 +1121,7 @@ impl Simulator {
                     match self.module.classes.get(cn) {
                         Some(cd) => {
                             if let Some(sig) = cd.properties.get(member) {
-                                break sig.type_name.clone();
+                                break sig.type_name.as_deref().cloned();
                             }
                             cur = cd.extends.as_deref();
                         }
@@ -1150,7 +1205,7 @@ impl Simulator {
                     if sig
                         .type_name
                         .as_deref()
-                        .is_some_and(|t| params.contains(t) || dimmed.contains(t))
+                        .is_some_and(|t| params.contains(t.as_str()) || dimmed.contains(t.as_str()))
                     {
                         names.insert(p.clone());
                     }
@@ -1440,11 +1495,19 @@ impl Simulator {
                         return None;
                     };
                     if self.member_is_static_coll(&b, &member.name) {
+                        self.ensure_spec_statics(&b, &s);
                         let saved = self.current_spec.take();
                         self.current_spec = Some((b.clone(), s.clone()));
                         let key = self.static_prop_key(&b, &member.name);
                         self.current_spec = saved;
                         return key;
+                    }
+                    let spec_pair = (b.clone(), s.clone());
+                    if let Some(k) =
+                        self.static_fixed_key_in_spec(&b, &member.name, Some(&spec_pair))
+                    {
+                        self.ensure_spec_statics(&b, &s);
+                        return Some(k);
                     }
                     None
                 }
@@ -2096,7 +2159,7 @@ impl Simulator {
                 .and_then(|cd| match cd.property_inits.get(name) {
                     Some(init) => super::elaborate::const_eval_i64_with_params(init, None)
                         .map(|v| Value::from_u64(v as u64, 64)),
-                    None => cd.properties.get(name).map(|sig| sig.value.clone()),
+                    None => cd.properties.get(name).map(|sig| sig.value.to_value()),
                 });
             if seed.is_some() {
                 return seed;
@@ -2200,10 +2263,12 @@ impl Simulator {
     /// declaration records its own (§8.25: they name its specialization).
     pub(super) fn note_formal_type_args(&mut self, name: &str, type_args: &[Expression]) {
         if !type_args.is_empty() {
-            self.var_type_args
-                .insert(name.to_string(), type_args.to_vec());
+            class_metadata!(
+                self.var_type_args,
+                insert(name.to_string(), type_args.to_vec())
+            );
         } else if !self.var_type_args.is_empty() {
-            self.var_type_args.remove(name);
+            class_metadata!(self.var_type_args, remove(name));
         }
     }
 
@@ -2588,13 +2653,17 @@ impl Simulator {
 
     /// The target of typedef `tn` declared in class `cn` or an ancestor.
     pub(super) fn class_local_typedef(&self, cn: &str, tn: &str) -> Option<&DataType> {
+        self.class_local_typedef_decl(cn, tn).map(|(_, dt)| dt)
+    }
+
+    pub(super) fn class_local_typedef_decl(&self, cn: &str, tn: &str) -> Option<(&str, &DataType)> {
         let mut cur: Option<&str> = Some(cn);
         let mut guard = 0;
         while let Some(c) = cur {
             guard += 1;
             let cd = self.module.classes.get(c)?;
             if let Some(dt) = cd.typedef_targets.get(tn) {
-                return Some(dt);
+                return Some((&cd.name, dt));
             }
             if guard > 64 {
                 return None;
@@ -3412,14 +3481,45 @@ impl Simulator {
             // handle, then walk the remaining segments as property reads.
             ExprKind::Ident(h) if h.path.len() >= 2 => {
                 let walk = |mut handle: usize, rest: &[HierPathSegment]| -> Option<usize> {
-                    for seg in rest {
+                    let mut i = 0;
+                    while i < rest.len() {
                         if handle == 0 {
                             return None;
                         }
-                        handle = self.member_handle(handle, &seg.name.name)?;
+                        // §7.2, §8.4: through a class-handle member of an
+                        // unpacked-struct property (`o.r.h`).
+                        if self.struct_prop_name_possible(&rest[i].name.name) {
+                            let names: Vec<&str> =
+                                rest[i..].iter().map(|s| s.name.name.as_str()).collect();
+                            if let Some((next, used)) = self.struct_prop_handle_walk(handle, &names)
+                            {
+                                handle = next;
+                                i += used;
+                                continue;
+                            }
+                        }
+                        handle = self.member_handle(handle, &rest[i].name.name)?;
+                        i += 1;
                     }
                     Some(handle)
                 };
+                // The same member reached with an implicit `this` (`r.h`).
+                if self.struct_prop_name_possible(&h.path[0].name.name)
+                    && h.path.iter().all(|s| s.selects.is_empty())
+                    && let Some(this) = self.this_stack.last().copied().flatten()
+                    && !self
+                        .local_stack
+                        .last()
+                        .is_some_and(|l| l.contains_key(&h.path[0].name.name))
+                {
+                    let names: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+                    if let Some((mut handle, used)) = self.struct_prop_handle_walk(this, &names) {
+                        for seg in &h.path[used..] {
+                            handle = self.member_handle(handle, &seg.name.name)?;
+                        }
+                        return Some(handle);
+                    }
+                }
                 // §8.14: a member some class redeclares is the copy the
                 // declared class of the chain up to it sees.
                 if self.shadowed_prop_mask != 0
@@ -3485,6 +3585,15 @@ impl Simulator {
                             .map(|h| h as usize);
                     }
                 }
+                // §7.2, §8.4: a class-handle member of an unpacked-struct
+                // property (`r.h`, `this.r.h`, `o.r.in.h`): the struct is no
+                // handle, its member's cell is.
+                if !self.no_class_objects()
+                    && self.chain_may_name_struct_prop(expr)
+                    && let Some(h) = self.struct_member_chain_handle(expr)
+                {
+                    return Some(h);
+                }
                 let bh = self.eval_handle_expr(base)?;
                 if bh == 0 {
                     return None;
@@ -3526,6 +3635,72 @@ impl Simulator {
             },
             _ => None,
         }
+    }
+
+    /// The object a member chain ENDING at a class-handle member of an
+    /// unpacked-struct class property refers to: `r.h` and `this.r.h` in a
+    /// method, `o.r.h` / `o.sub.r.in.h` through handles. `None` for any other
+    /// chain or a null member.
+    fn struct_member_chain_handle(&self, expr: &Expression) -> Option<usize> {
+        let mut names: Vec<&str> = Vec::new();
+        let mut cur = expr;
+        let start = loop {
+            match &cur.kind {
+                ExprKind::MemberAccess { expr, member } => {
+                    names.push(member.name.as_str());
+                    cur = expr;
+                }
+                ExprKind::This => break self.this_stack.last().copied().flatten(),
+                ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                    names.extend(h.path.iter().rev().map(|s| s.name.name.as_str()));
+                    break None;
+                }
+                _ => return None,
+            }
+        };
+        names.reverse();
+        // `(object, first member)` candidates: an explicit `this`, an
+        // implicit one, then a handle variable at the head.
+        let mut starts: Vec<(usize, usize)> = Vec::new();
+        match start {
+            Some(this) => starts.push((this, 0)),
+            None => {
+                let head = *names.first()?;
+                let local = self
+                    .local_stack
+                    .last()
+                    .is_some_and(|l| l.contains_key(head));
+                if !local && let Some(this) = self.this_stack.last().copied().flatten() {
+                    starts.push((this, 0));
+                }
+                if let Some(h) = self.eval_ident_handle(head).filter(|&h| h != 0) {
+                    starts.push((h, 1));
+                }
+            }
+        }
+        'next: for (mut handle, mut i) in starts {
+            let mut stepped = false;
+            while i < names.len() {
+                if let Some((next, used)) = self.struct_prop_handle_walk(handle, &names[i..]) {
+                    handle = next;
+                    i += used;
+                    stepped = true;
+                    continue;
+                }
+                match self
+                    .member_handle(handle, names[i])
+                    .filter(|&h| h != 0 && self.heap.get(h).is_some_and(|o| o.is_some()))
+                {
+                    Some(h) => handle = h,
+                    None => continue 'next,
+                }
+                i += 1;
+            }
+            if stepped {
+                return Some(handle);
+            }
+        }
+        None
     }
 
     /// The handle held by element `index` of the collection stored as `coll`
@@ -4655,8 +4830,7 @@ impl Simulator {
     /// positional order), or a typedef for a specialization. None for a
     /// plain class or an unresolvable type. Used to seed `current_spec`
     /// when a static method is dispatched through a null receiver whose
-    /// declared type is specialized, so the method body's bare
-    /// self-references denote the current specialization.
+    /// declared type is specialized, so the method sees its type parameters.
     pub(super) fn spec_from_declared_type(&self, decl: &str) -> Option<(String, String)> {
         let cand = self
             .positional_spec_text(decl)

@@ -52,7 +52,7 @@ impl Simulator {
                 })
                 .collect();
             for (k, v) in ret_layouts {
-                self.module.packed_struct_fields.entry(k).or_insert(v);
+                class_metadata!(self.module.packed_struct_fields, insert_if_absent(k, || v));
             }
         }
         self.sanitize_class_hierarchy();
@@ -253,6 +253,7 @@ impl Simulator {
                 if !sig_edges.is_empty() {
                     self.clocking_sig_out_edge.insert(cb_name.clone(), sig_edges);
                 }
+                self.clocking_in_indexed_scope |= cb_name.contains('[');
                 self.clocking_meta.insert(cb_name.clone(), (clk, sigs));
                 self.clocking_edge.insert(cb_name.clone(), edge);
                 self.clocking_prev_clock.insert(cb_name.clone(), 2);
@@ -314,9 +315,9 @@ impl Simulator {
                 (
                     n.clone(),
                     cd.is_default,
-                    cd.default_output_skew.clone(),
+                    cd.default_output_skew.as_deref().cloned(),
                     out_per_sig,
-                    cd.default_input_skew.clone(),
+                    cd.default_input_skew.as_deref().cloned(),
                     in_per_sig,
                 )
             })
@@ -331,8 +332,10 @@ impl Simulator {
             // A `#1ns` skew is an ABSOLUTE time literal (stored in seconds);
             // convert against the global tick directly — eval_delay_ticks'
             // module-timescale context isn't established at compile time.
+            // §3.14.1: by an exact power of ten (`secs / 1e-15` is not).
             if let ExprKind::Number(crate::ast::expr::NumberLiteral::Time(secs)) = &e.kind {
-                return (secs / slf.tick_s).round() as u64;
+                let ticks = super::elaborate::scale_pow10(*secs, -Self::secs_to_exp(slf.tick_s));
+                return super::elaborate::round_time_units(ticks) as u64;
             }
             // §14.4: a plain number is in the time unit of the module or
             // interface declaring the block (unlike statement delays, the
@@ -478,7 +481,7 @@ impl Simulator {
         // into the bit-concat path and truncates to one operand's 1024-bit
         // width. LRM §6.16 / §11.4.12.
         for name in self.module.string_signals.iter() {
-            self.string_signals.insert(name.clone());
+            class_metadata!(self.string_signals, insert(name.clone()));
         }
 
         // Register static member collections (`static T m[$]`, `static T
@@ -489,23 +492,6 @@ impl Simulator {
         // from each declaring class's `static_assoc_key_types` so a
         // `static T map[string]` gets string storage (hashing the bare name
         // as NUMERIC would corrupt foreach()/first()/next()).
-        let _static_cols: Vec<(String, bool, u32, bool)> = self
-            .module
-            .classes
-            .values()
-            .flat_map(|cd| {
-                cd.static_collections
-                    .iter()
-                    .map(move |(name, is_assoc, width)| {
-                        let is_str = cd
-                            .static_assoc_key_types
-                            .get(name)
-                            .map(|kt| kt == "string")
-                            .unwrap_or(false);
-                        (name.clone(), *is_assoc, *width, is_str)
-                    })
-            })
-            .collect();
         // A static-collection bare name declared by TWO SIBLING classes must
         // be stored per DECLARING class (§8.9) — compute that set up front.
         // A static-collection name needs per-DECLARING-class storage whenever
@@ -548,7 +534,7 @@ impl Simulator {
         }
         self.colliding_static_colls = colliding_names.iter().cloned().collect();
         self.colliding_static_colls_ready = true;
-        let mut static_cols: Vec<(String, bool, u32, bool)> = Vec::new();
+        let mut static_cols = Vec::new();
         for cd in self.module.classes.values() {
             for (name, is_assoc, width) in &cd.static_collections {
                 let is_str = cd
@@ -572,22 +558,31 @@ impl Simulator {
                     *is_assoc,
                     *width,
                     is_str,
+                    cd.queue_property_names.contains(name),
+                    cd.queue_property_bounds.get(name).and_then(|bound| {
+                        super::elaborate::const_eval_i64_with_params(
+                            bound,
+                            Some(&self.module.parameters),
+                        )
+                        .and_then(Self::bounded_queue_capacity)
+                    }),
                 ));
             }
         }
         self.register_struct_member_collections();
-        for (name, is_assoc, width, is_str) in static_cols {
+        for (name, is_assoc, width, is_str, is_queue, capacity) in static_cols {
+            if is_queue {
+                class_metadata!(self.module.queue_vars, insert(name.clone()));
+                if let Some(capacity) = capacity {
+                    class_metadata!(self.module.queue_max_sizes, insert(name.clone(), capacity));
+                }
+            }
             if is_assoc {
-                self.module
-                    .associative_arrays
-                    .entry(name.clone())
+                class_metadata!(self.module.associative_arrays, entry(name.clone()))
                     .or_insert(is_str);
             } else {
-                self.module.dynamic_arrays.insert(name.clone());
-                self.module
-                    .arrays
-                    .entry(name.clone())
-                    .or_insert((0, 63, width));
+                class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
+                class_metadata!(self.module.arrays, entry(name.clone())).or_insert((0, 63, width));
                 self.set_queue_size(&name, 0);
             }
         }
@@ -615,10 +610,6 @@ impl Simulator {
         // classes declaring the same member name get separate stores.
         for (cls, name, lo, hi, width) in static_fixed {
             let key = format!("{}::{}", cls, name);
-            self.module
-                .arrays
-                .entry(key.clone())
-                .or_insert((lo, hi, width));
             // §6.8: a 4-STATE element type defaults to x, not 0 — only
             // two-state elements (int/byte/bit...) start at zero. The
             // declared type is on the owning class's property table.
@@ -635,6 +626,7 @@ impl Simulator {
             } else {
                 Value::all_x(width)
             };
+            class_metadata!(self.module.arrays, entry(key.clone())).or_insert((lo, hi, width));
             for i in lo..=hi {
                 let elem = format!("{}[{}]", key, i);
                 self.widths.insert(elem.clone(), width);
@@ -676,6 +668,88 @@ impl Simulator {
             self.initialize_class_fixed_array(&cn, &prop, &init);
         }
 
+        // §8.9, §6.8: a static dynamic array, queue or associative array
+        // with an initializer (`static sew_e set[] = '{SEW8, SEW16};`,
+        // `static int q[$] = {1, 2};`, `static int m[string] = '{"a": 1};`)
+        // has the one store registered empty above, and nothing ran its
+        // initializer: `Cls::set.size()` read 0 and a constraint
+        // `v inside {set}` had no solution. Run each initializer once, in
+        // its declaring class's static context, into that store (the
+        // `Class::name` key when two classes declare the name): a pattern
+        // or queue concatenation element by element, as the per-instance
+        // path does (`N{expr}` items expanded, §10.9.1), an associative-
+        // array pattern with its `default:` (§7.9.11), and any other
+        // expression, such as a call that returns the whole collection, as
+        // the assignment `name = init;`.
+        // Parameterized classes are skipped, as for the fixed arrays above.
+        let mut seen_coll_inits: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let static_coll_inits: Vec<(String, String, bool, u32, Expression)> = self
+            .module
+            .classes
+            .iter()
+            .filter(|(cn, _)| !self.class_is_parameterized(cn))
+            .flat_map(|(_, cd)| {
+                cd.static_collections
+                    .iter()
+                    .filter_map(|(name, is_assoc, width)| {
+                        cd.property_inits.get(name).map(|init| {
+                            (
+                                cd.name.clone(),
+                                name.clone(),
+                                *is_assoc,
+                                *width,
+                                init.clone(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            // A module class is listed under its instance-qualified name and
+            // an alias; both are one declaration.
+            .filter(|(cn, name, ..)| seen_coll_inits.insert((cn.clone(), name.clone())))
+            .collect();
+        for (cn, name, is_assoc, width, init) in static_coll_inits {
+            let store = if colliding_names.contains(name.as_str()) {
+                format!("{}::{}", cn, name)
+            } else {
+                name.clone()
+            };
+            let signature = self.canonicalize_spec_sig(&cn, "");
+            let saved_spec = self.current_spec.replace((cn.clone(), signature));
+            let elem_type = self
+                .module
+                .classes
+                .get(&cn)
+                .and_then(|class| self.class_prop_elem_type(class, &name))
+                .cloned();
+            self.class_context_stack.push(Some(cn));
+            self.this_stack.push(None);
+            let (pattern, assoc_items) = match &self.unpacked_pattern(&init).kind {
+                ExprKind::AssignmentPattern(items) if is_assoc => (true, Some(items.clone())),
+                ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_) => (true, None),
+                _ => (false, None),
+            };
+            if let Some(items) = assoc_items {
+                self.assign_class_assoc_pattern(&store, width, &items);
+            } else if pattern && !is_assoc {
+                self.populate_queue_from_init(&store, &init, elem_type);
+            } else {
+                let lhs = super::property_initialization::prop_ident_expr(&name);
+                let stmt = Statement::new(
+                    StatementKind::BlockingAssign {
+                        lvalue: lhs.clone(),
+                        rvalue: init.clone(),
+                    },
+                    init.span,
+                );
+                self.exec_stmt_blocking_assign(&stmt, &lhs, &init);
+            }
+            self.this_stack.pop();
+            self.class_context_stack.pop();
+            self.current_spec = saved_spec;
+        }
+
         // Run static property initializers that call functions, e.g. riscv-dv's
         // per-instruction `static bit _ = riscv_instr::register(NAME)` (the
         // DEFINE_INSTR registration). The lazy static-init path only stores the
@@ -704,6 +778,9 @@ impl Simulator {
                     .iter()
                     .filter(|(p, e)| {
                         cd.static_properties.contains(*p)
+                            // A static collection's initializer ran above,
+                            // element by element, into its store.
+                            && !cd.static_collections.iter().any(|(n, ..)| n == *p)
                             && (Self::expr_contains_call(e)
                                 // bare `= new` (no parens) parses as an Ident,
                                 // not a Call — `static C inst = new;` must
@@ -727,7 +804,12 @@ impl Simulator {
                 let name = classes
                     .get(cn)
                     .map_or_else(|| cn.clone(), |cd| cd.name.clone());
-                (name, prop.clone(), init.span.start, init.span.end)
+                (
+                    name,
+                    prop.clone(),
+                    init.span.start as usize,
+                    init.span.end as usize,
+                )
             };
         let mut spellings: HashMap<(String, String, usize, usize), Vec<String>> =
             HashMap::default();
@@ -791,7 +873,7 @@ impl Simulator {
                 .classes
                 .get(&cn)
                 .and_then(|cd| cd.properties.get(&prop))
-                .map(|p| p.value.clone())
+                .map(|p| p.value.to_value())
                 .unwrap_or_else(|| Value::zero(32));
             let cells: Vec<String> = names
                 .iter()
@@ -862,7 +944,7 @@ impl Simulator {
                         args.iter().map(|e| self.expr_to_spec_fragment(e)).collect();
                     if let Some(frags) = frags {
                         referenced_specs.push((
-                            base.clone(),
+                            base.to_string(),
                             self.canonicalize_spec_sig(base, &frags.join(",")),
                         ));
                     }
@@ -1159,35 +1241,15 @@ impl Simulator {
             // Gate read masks assume no delays (`comb_entry_read_masks`).
             self.comb_dep_edges.clear();
         }
-        // Signals whose delay came from SDF back-annotation. SDF is
-        // authoritative: it REPLACES the specify path delay (SDF standard, and
-        // it keeps this CLI path consistent with the runtime `$sdf_annotate`
-        // path, which clobbers). Without this set a specify delay could `.max()`
-        // upward over a smaller annotated value — the two paths would disagree.
-        let mut sdf_annotated: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        if let Some(ref ann) = self.sdf_annotation {
-            let mut count = 0;
-            for (sig_name, &delay) in &ann.signal_delays {
-                if let Some(&id) = self.signal_name_to_id.get(sig_name.as_str()) {
-                    self.sdf_delays[id] = apply_delay_mode(delay);
-                    sdf_annotated.insert(id);
-                    count += 1;
-                }
-            }
-            eprintln!("[SDF] annotated {} signals with delays", count);
-        }
         if use_specify {
             for (sig_name, &delay) in &self.module.specify_delays {
                 if let Some(&id) = self.signal_name_to_id.get(sig_name.as_str()) {
-                    if sdf_annotated.contains(&id) {
-                        continue; // SDF back-annotation overrides the specify delay
-                    }
                     self.sdf_delays[id] = self.sdf_delays[id].max(apply_delay_mode(delay));
                 }
             }
-            // The per-transition, per-condition choice between them.
-            self.build_module_paths(&sdf_annotated, apply_delay_mode);
+            self.build_module_paths(apply_delay_mode);
         }
+        self.apply_sdf_path_delays();
         // §28.11 gate fall delays: resolve names to ids once. Honours the same
         // delay-mode overrides as the rise delay (`+delay_mode_zero` etc.), so
         // a zero-delay GLS run stays zero-delay on both edges.
@@ -1468,23 +1530,75 @@ impl Simulator {
         // only a few thousand edge-sensitive ones, the dense layout wasted
         // ~14 MB on empty Vec stubs. Walk blocks once into a temp HashMap,
         // then materialize in edge_signal_ids order.
-        let mut by_sid: HashMap<usize, EdgeFanout> = HashMap::default();
+        #[derive(Default)]
+        struct EdgeFanoutBuild {
+            posedge: Vec<u32>,
+            negedge: Vec<u32>,
+            anyedge: Vec<u32>,
+            lsbedge: Vec<u32>,
+        }
+        let mut by_sid: HashMap<usize, EdgeFanoutBuild> = HashMap::default();
         for (block_idx, block) in self.edge_blocks.iter().enumerate() {
+            let b = block_idx as u32;
             for sid in &block.resolved_sensitivities {
                 let fanout = by_sid.entry(sid.signal_id).or_default();
                 match sid.edge {
-                    EdgeKind::Posedge => fanout.posedge.push(block_idx),
-                    EdgeKind::Negedge => fanout.negedge.push(block_idx),
-                    EdgeKind::AnyEdge => fanout.anyedge.push(block_idx),
-                    EdgeKind::LsbEdge => fanout.lsbedge.push(block_idx),
+                    EdgeKind::Posedge => fanout.posedge.push(b),
+                    EdgeKind::Negedge => fanout.negedge.push(b),
+                    EdgeKind::AnyEdge => fanout.anyedge.push(b),
+                    EdgeKind::LsbEdge => fanout.lsbedge.push(b),
                 }
             }
         }
+        let batch_armed_edges =
+            std::env::var("XEZIM_ARMED_EDGE_BATCH").ok().as_deref() == Some("1");
+        let edge_block_count = self.edge_blocks.len();
         self.edge_blocks_by_sig = self
             .edge_signal_ids
             .iter()
-            .map(|sid| by_sid.remove(sid).unwrap_or_default())
+            .map(|sid| {
+                let b = by_sid.remove(sid).unwrap_or_default();
+                let (posedge_batches, negedge_batches) = if batch_armed_edges {
+                    (
+                        edges::EdgeBatch::build(&b.posedge, edge_block_count),
+                        edges::EdgeBatch::build(&b.negedge, edge_block_count),
+                    )
+                } else {
+                    (Box::default(), Box::default())
+                };
+                EdgeFanout {
+                    posedge: b.posedge.into_boxed_slice(),
+                    negedge: b.negedge.into_boxed_slice(),
+                    posedge_batches,
+                    negedge_batches,
+                    anyedge: b.anyedge.into_boxed_slice(),
+                    lsbedge: b.lsbedge.into_boxed_slice(),
+                }
+            })
             .collect();
+        if batch_armed_edges {
+            let mut fanouts = 0;
+            let mut members = 0;
+            let mut windows = 0;
+            for fanout in &self.edge_blocks_by_sig {
+                for (blocks, batches) in [
+                    (&fanout.posedge, &fanout.posedge_batches),
+                    (&fanout.negedge, &fanout.negedge_batches),
+                ] {
+                    if !batches.is_empty() {
+                        fanouts += 1;
+                        members += blocks.len();
+                        windows += batches.len();
+                    }
+                }
+            }
+            chatter!(
+                "[EVENT-EDGE] Batch plan: {} fanouts, {} members, {} windows",
+                fanouts,
+                members,
+                windows
+            );
+        }
         // Record which edge blocks carry an `iff` guard so check_edges can
         // evaluate it (LRM §9.4.2.3) without scanning every block each tick.
         self.edge_blocks_with_iff = self
@@ -1498,12 +1612,41 @@ impl Simulator {
             "build edge and dependency indexes",
             &mut compile_phase_start,
         );
+        // §6.18: reject assigning a non-class value (an enum member or integer
+        // literal) to a class-handle variable before any initializer executes.
+        // Must stay side-effect free (no `resolve_hier_name` cache pollution).
+        self.check_class_handle_assignment_type();
+        if !self.compile_errors.is_empty() {
+            return;
+        }
+        // §6.8, §6.21, §10.5: execute static / package-global initializers and
+        // synthesized top-level runtime declaration initializers BEFORE time 0
+        // (`capture_sampled_defaults`, edge snapshots, and process start) so
+        // variables hold their initialized values before any `always` process
+        // observes or snapshots them, generating no time-0 event.
+        {
+            let init_blocks = std::mem::take(&mut self.module.initial_blocks);
+            for ib in &init_blocks {
+                self.hoist_static_decls(&ib.stmt, &ib.scope);
+            }
+            self.module.initial_blocks = init_blocks;
+        }
+        let mut pre_inits = std::mem::take(&mut self.module.static_init_blocks);
+        pre_inits.extend(
+            self.module
+                .initial_blocks
+                .extract_if(.., |ib| Self::is_synthesized_decl_init(ib)),
+        );
+        self.exec_pre_time0_init_blocks(pre_inits, false);
         // §16.5.1: a sampled-value function's default sampled values are the
         // values before time 0 — declaration initializers, else type
         // defaults — so take them before the time-0 settle drives any net or
         // continuously assigned variable. The procedural watches read theirs
         // when they register.
         self.capture_sampled_defaults();
+        // §16.14.6: the clocks whose time-step start a procedural concurrent
+        // assertion's registration reads.
+        self.collect_sva_clock_watch();
         // §16.9.3: pre-register sampled-value watches BEFORE the initial
         // blocks are consumed into scheduled processes, so clock-edge
         // history accumulates from the first edge.
@@ -1546,6 +1689,7 @@ impl Simulator {
         // constant nets, and the reference fires them once at t0. Snapshotting
         // AFTER the settle erased that change and the blocks never ran.
         self.snapshot_edge_signals_full();
+        self.hold_time0_effect_entries();
         self.in_pre_process_settle = true;
         self.settle_combinatorial();
         self.fire_time0_input_port_blocks();
@@ -1602,18 +1746,6 @@ impl Simulator {
         // #7 lazy-prefix path: also drain `pending_initial` one-at-a-time.
         // A pending block is materialized just before scheduling and dropped
         // after, so peak memory is at most one materialized InitialBlock.
-        // §6.18: reject assigning a non-class value (an enum member or integer
-        // literal) to a class-handle variable. The reference elaborator flags
-        // this at compile time; surface a compile error so simulation never
-        // runs. Deliberately conservative and side-effect free (it only reads
-        // declared types and enum-member tables — it must NOT call
-        // resolve_hier_name, which would pre-populate the shared per-AST-node
-        // name cache with process-scope-free resolutions that later corrupt
-        // name resolution at simulation time).
-        self.check_class_handle_assignment_type();
-        if !self.compile_errors.is_empty() {
-            return;
-        }
         let pending_initial = std::mem::take(&mut self.module.pending_initial);
         let initial_blocks = std::mem::take(&mut self.module.initial_blocks);
         if std::env::var("XEZIM_TRACE_INIT").ok().as_deref() == Some("1") {
@@ -1638,26 +1770,41 @@ impl Simulator {
             // A local claimed elsewhere: by a top item, or by another
             // process (another instance of the module included).
             let mut counts: HashMap<&str, usize> = HashMap::default();
-            for st in pending_initial
-                .iter()
-                .map(|p| &*p.source)
-                .chain(initial_blocks.iter().map(|b| &b.stmt))
-            {
-                Self::for_each_decl_name(st, &mut |n, _| *counts.entry(n).or_insert(0) += 1);
-            }
+            let mut scoped_conflicts = HashSet::default();
             let m = &self.module;
-            counts
-                .into_iter()
-                .filter(|&(n, c)| {
-                    c >= 2
-                        || self.signal_name_to_id.contains_key(n)
-                        || m.arrays.contains_key(n)
-                        || m.associative_arrays.contains_key(n)
-                        || m.dynamic_arrays.contains(n)
-                        || m.queue_vars.contains(n)
-                })
-                .map(|(n, _)| n.to_string())
-                .collect()
+            for p in &pending_initial {
+                Self::for_each_decl_name(&p.source, &mut |name, _| {
+                    *counts.entry(name).or_insert(0) += 1;
+                    // A local may shadow an instance parameter even when
+                    // its bare name is unused anywhere else in the design.
+                    if m.parameters.contains_key(&format!("{}{name}", p.ctx.prefix))
+                        || (!p.gen_scope.is_empty()
+                            && m.parameters.contains_key(&format!(
+                                "{}{}.{name}", p.ctx.prefix, p.gen_scope
+                            )))
+                    {
+                        scoped_conflicts.insert(name.to_string());
+                    }
+                });
+            }
+            for b in &initial_blocks {
+                Self::for_each_decl_name(&b.stmt, &mut |n, _| *counts.entry(n).or_insert(0) += 1);
+            }
+            scoped_conflicts.extend(
+                counts
+                    .into_iter()
+                    .filter(|&(n, c)| {
+                        c >= 2
+                            || self.signal_name_to_id.contains_key(n)
+                            || m.parameters.contains_key(n)
+                            || m.arrays.contains_key(n)
+                            || m.associative_arrays.contains_key(n)
+                            || m.dynamic_arrays.contains(n)
+                            || m.queue_vars.contains(n)
+                    })
+                    .map(|(n, _)| n.to_string()),
+            );
+            scoped_conflicts
         };
         let claims = |nm: &str| claim_set.contains(nm);
         let mut rename_pending = |p: super::elaborate::PendingInitial| {
@@ -1693,31 +1840,12 @@ impl Simulator {
         } else {
             pending_initial
         };
-        for ib in early.iter().chain(initial_blocks.iter()) {
+        for ib in early.iter() {
             self.hoist_static_decls(&ib.stmt, &ib.scope);
         }
-        // Static/package-global initializers must run before any `initial`
-        // block (and the lazy-prefix pending ones) so package globals are
-        // populated before user code reads them. Schedule them first so they
-        // receive the lowest pids (the time-0 queue runs lower pids first).
-        for ib in std::mem::take(&mut self.module.static_init_blocks) {
-            let span = ib.stmt.span;
-            let stmts = match ib.stmt.kind {
-                StatementKind::SeqBlock { stmts, .. } => stmts,
-                other => vec![Statement::new(other, span)],
-            };
-            let pid = self.next_pid;
-            self.next_pid += 1;
-            // §6.21: an instance-scoped static initializer (deferred by
-            // `defer_static_syscall_inits`) needs the same name-resolution
-            // hint initial blocks get, so bare names, module-level function
-            // calls and `%m` resolve in the DECLARING instance's scope.
-            if !ib.scope.is_empty() {
-                self.process_scope_hint.insert(pid, ib.scope);
-            }
-            self.process_origin
-                .insert(pid, (span, "static initializer"));
-            self.event_queue.schedule(0, pid, stmts.into());
+        let late_statics = std::mem::take(&mut self.module.static_init_blocks);
+        if !late_statics.is_empty() {
+            self.exec_pre_time0_init_blocks(late_statics, true);
         }
         // §16.5/§16.14: declarative concurrent assertions exist before
         // Active processes run, including an initial clock's time-zero edge.
@@ -1791,6 +1919,7 @@ impl Simulator {
                 return false;
             }
             !Self::stmt_contains_event_control(&p.source)
+                && !Self::source_ends_in_delay_forever(&p.source)
                 && !Self::stmt_has_call_statement(&p.source)
         };
         let (deferred_pending, direct_pending): (Vec<_>, Vec<_>) =
@@ -1822,10 +1951,10 @@ impl Simulator {
                     };
                     let stmts = match ib.stmt.kind {
                         StatementKind::SeqBlock { stmts, .. } => stmts,
-                        other => vec![Statement::new(other, ib.stmt.span)],
+                        other => vec![Statement::new(other, ib.stmt.span)].into(),
                     };
                     let is_blocking = stmts.iter().any(|st| self.stmt_is_blocking(st));
-                    (scope, span, block_label, is_blocking, None, Some(stmts))
+                    (scope, span, block_label, is_blocking, None, Some(stmts.into_vec()))
                 }
                 InitItem::Lazy(p) => {
                     let scope = p.scope();
@@ -1859,7 +1988,7 @@ impl Simulator {
                     self.clock_gen_src.push((
                         self.clock_generators.len(),
                         scope.clone(),
-                        span.start,
+                        span.start as usize,
                     ));
                     self.clock_generators.push(cg);
                     if !self.sva_sites.is_empty() {
@@ -1899,18 +2028,23 @@ impl Simulator {
                                 // per-statement waiter and UDP evaluation order
                                 // their pinned traces rely on. A labeled block is
                                 // a hierarchical scope (`disable lbl`, `lbl.v`)
-                                // the FSM does not model.
+                                // the FSM does not model. A delay-only
+                                // `forever` after untimed set-up is not such a
+                                // sequence but a free-running loop, the
+                                // `always` form that compiles by default
+                                // (§9.2.2.1).
                                 std::env::var_os("XEZIM_VALUE_TRACE").is_none()
                                     && block_label.is_none()
-                                    && stmts.iter().any(Self::stmt_contains_event_control)
-                                    && stmts.iter().all(|st| self.stmt_is_plain_stimulus(st))
+                                    && ((stmts.iter().any(Self::stmt_contains_event_control)
+                                        && stmts.iter().all(|st| self.stmt_is_plain_stimulus(st)))
+                                        || self.stmts_end_in_delay_loop(stmts))
                             }
                         };
                     if admit {
                         let wrapped = Statement::new(
                             StatementKind::SeqBlock {
                                 name: None,
-                                stmts: stmts.clone(),
+                                stmts: stmts.clone().into(),
                             },
                             span,
                         );
@@ -1955,9 +2089,9 @@ impl Simulator {
         for ib in std::mem::take(&mut self.module.program_initial_blocks) {
             let stmts = match ib.stmt.kind {
                 StatementKind::SeqBlock { stmts, .. } => stmts,
-                other => vec![Statement::new(other, ib.stmt.span)],
+                other => vec![Statement::new(other, ib.stmt.span)].into(),
             };
-            self.pending_reactive.push((stmts, ib.scope));
+            self.pending_reactive.push((stmts.into_vec(), ib.scope));
         }
         // The reactive region of time 0 runs at the end of the time-0 slot;
         // make sure that slot exists even when no module process starts
@@ -1982,6 +2116,127 @@ impl Simulator {
         mark_compile_phase("schedule initial blocks", &mut compile_phase_start);
         self.init_value_trace();
         self.rebuild_signal_commit_plans();
+        // `scope_parents_by_leaf` is only consulted while compiling comb/process
+        // sensitivity; release the full-namespace index once compilation ends.
+        self.scope_parents_by_leaf = HashMap::default();
         self.compiled = true;
+    }
+
+    /// True if `ib` is an elaborator-synthesized variable declaration
+    /// initializer (`Span::dummy()` on either the statement or its blocking
+    /// assignment lvalue, containing only blocking assignments).
+    fn is_synthesized_decl_init(ib: &super::elaborate::InitialBlock) -> bool {
+        let dummy = |sp: crate::ast::Span| sp.start == 0 && sp.end == 0;
+        let s = &ib.stmt;
+        let synth_span = dummy(s.span)
+            || matches!(&s.kind, StatementKind::BlockingAssign { lvalue, .. } if dummy(lvalue.span));
+        if !synth_span {
+            return false;
+        }
+        fn all_blocking(st: &Statement) -> bool {
+            match &st.kind {
+                StatementKind::BlockingAssign { .. } => true,
+                StatementKind::SeqBlock { name: None, stmts } => {
+                    !stmts.is_empty() && stmts.iter().all(all_blocking)
+                }
+                _ => false,
+            }
+        }
+        all_blocking(s)
+    }
+
+    /// Execute static and synthesized declaration initializer blocks before
+    /// time 0 (`compile()`), cleaning up transient process state and dirty
+    /// tracking so initialization generates no time-0 change events (§6.8).
+    fn exec_pre_time0_init_blocks(
+        &mut self,
+        blocks: Vec<super::elaborate::InitialBlock>,
+        refresh_edge_snap: bool,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        let prev_active = ACTIVE_SIMULATOR.with(|cell| cell.get());
+        let self_ptr = self as *mut Simulator;
+        ACTIVE_SIMULATOR.with(|cell| cell.set(self_ptr));
+        let prev_global =
+            GLOBAL_ACTIVE_SIMULATOR.swap(self_ptr, std::sync::atomic::Ordering::AcqRel);
+        self.vpi_self_ptr = self_ptr;
+
+        let saved_pid = self.current_pid;
+        let saved_scope = self.current_scope.clone();
+        let saved_hint = self.name_resolve_hint.borrow_mut().take();
+        let saved_activation = self.activation_scope.borrow_mut().take();
+        let saved_block_scope = std::mem::take(&mut self.m_block_scope);
+        let saved_block_scope_id = std::mem::replace(&mut self.m_block_scope_id, u32::MAX);
+        let saved_block_active = std::mem::replace(&mut self.m_block_active, false);
+        self.in_pre_time0_init = true;
+
+        for ib in blocks {
+            if self.finished {
+                break;
+            }
+            let tmp_pid = self.next_pid;
+            self.next_pid += 1;
+            self.current_pid = tmp_pid;
+            self.current_scope.clone_from(&ib.scope);
+            *self.name_resolve_hint.borrow_mut() =
+                (!ib.scope.is_empty()).then(|| ib.scope.clone());
+            *self.activation_scope.borrow_mut() =
+                (!ib.scope.is_empty()).then(|| ib.scope.clone());
+            self.m_block_scope.clear();
+            self.m_block_scope_id = u32::MAX;
+            self.m_block_active = false;
+            if !ib.scope.is_empty() {
+                self.process_scope_hint.insert(tmp_pid, ib.scope);
+            }
+            self.exec_statement(&ib.stmt);
+            if !self.process_parents.values().any(|&p| p == tmp_pid) {
+                self.process_scope_hint.remove(&tmp_pid);
+                self.process_m_scope.remove(&tmp_pid);
+                self.process_m_label.remove(&tmp_pid);
+                self.process_origin.remove(&tmp_pid);
+                self.pid_src_file.remove(&tmp_pid);
+                self.process_contexts.remove(&tmp_pid);
+                self.finished_pids.remove(&tmp_pid);
+                self.killed_pids.remove(&tmp_pid);
+            }
+        }
+
+        self.in_pre_time0_init = false;
+        self.current_pid = saved_pid;
+        self.current_scope = saved_scope;
+        *self.name_resolve_hint.borrow_mut() = saved_hint;
+        *self.activation_scope.borrow_mut() = saved_activation;
+        self.m_block_scope = saved_block_scope;
+        self.m_block_scope_id = saved_block_scope_id;
+        self.m_block_active = saved_block_active;
+        ACTIVE_SIMULATOR.with(|cell| cell.set(prev_active));
+        GLOBAL_ACTIVE_SIMULATOR.store(prev_global, std::sync::atomic::Ordering::Release);
+
+        if refresh_edge_snap {
+            for &id in &self.dirty_list {
+                if id < self.prev_val.len() && id < self.signal_table.len() {
+                    let (v, x) = self.signal_table[id].raw_bits();
+                    self.prev_val[id] = v;
+                    self.prev_xz[id] = x;
+                    if self.signal_widths.get(id).copied().unwrap_or(0) > 64 {
+                        self.prev_wide.insert(id, self.signal_table[id].clone());
+                    }
+                }
+            }
+        }
+        for id in self.dirty_list.drain(..) {
+            if id < self.dirty_signals.len() {
+                self.dirty_signals[id] = false;
+            }
+        }
+        self.dirty_any = false;
+        self.table_modified = false;
+        for p in self.changed_edge_pos.drain(..) {
+            if p < self.edge_pos_seen.len() {
+                self.edge_pos_seen[p] = false;
+            }
+        }
     }
 }

@@ -1497,7 +1497,7 @@ impl<'a> Builder<'a> {
                 _ => return (NONE, 0),
             },
         };
-        if span.start >= text.len() {
+        if span.start as usize >= text.len() {
             return (NONE, 0);
         }
         let starts = self.line_starts[fi].get_or_insert_with(|| {
@@ -1511,7 +1511,7 @@ impl<'a> Builder<'a> {
             v
         });
         let out = starts
-            .partition_point(|&s| s <= span.start)
+            .partition_point(|&s| s <= span.start as usize)
             .saturating_sub(1);
         if fi >= nsrc {
             let path = self.lib_texts[fi - nsrc].0.clone();
@@ -1640,7 +1640,7 @@ impl<'a> Builder<'a> {
         let mut def_name = if inst_idx < 0 {
             sim.module.name.clone()
         } else {
-            sim.module.instances[inst_idx as usize].def_name.clone()
+            sim.module.instances[inst_idx as usize].def_name.to_string()
         };
         // §23.11 / §37: bind specializations retain the host's source
         // definition, so its declarations and bound port connections exist.
@@ -2035,7 +2035,7 @@ impl<'a> Builder<'a> {
             a.span,
             AssertRole::Directive,
             lab.clone(),
-            a.span.start,
+            a.span.start as usize,
             kind,
             ctx,
         );
@@ -2064,7 +2064,7 @@ impl<'a> Builder<'a> {
                 a.span,
                 AssertRole::PropertyInst,
                 lab,
-                a.span.start,
+                a.span.start as usize,
                 kind,
                 ctx,
             );
@@ -2774,7 +2774,7 @@ impl<'a> Builder<'a> {
                 // §10.3.1 net declaration assignment.
                 let lhs = self.var_expr(o);
                 let rhs = self.expr_obj(init, ctx.scope, ctx.file);
-                let delay = match &nd.delay {
+                let delay = match nd.delay() {
                     Some(e) => self.expr_obj(e, ctx.scope, ctx.file),
                     None => NONE,
                 };
@@ -3274,7 +3274,7 @@ impl<'a> Builder<'a> {
                 prim_type,
                 def,
                 &terms,
-                gi.delay.as_ref(),
+                gi.delay.as_deref(),
                 inputs,
                 g.span,
                 ctx,
@@ -3289,7 +3289,7 @@ impl<'a> Builder<'a> {
         ty: c_int,
         prim_type: c_int,
         def: &str,
-        terms: &[(&'a Expression, c_int)],
+        terms: &[(&Expression, c_int)],
         delay: Option<&'a Expression>,
         inputs: u32,
         span: Span,
@@ -3357,19 +3357,26 @@ impl<'a> Builder<'a> {
         let def = self.defs.get(mi.module_name.name.as_str()).copied();
         if let Some((DefRef::Udp(u), _)) = def {
             for hi in &mi.instances {
-                let exprs: Vec<&'a Expression> = hi
+                let exprs: Vec<std::borrow::Cow<'a, Expression>> = hi
                     .connections
                     .iter()
                     .filter_map(|c| match c {
-                        PortConnection::Ordered(Some(e)) => Some(e),
-                        PortConnection::Named { expr: Some(e), .. } => Some(e),
+                        PortConnection::Ordered(Some(e)) => {
+                            Some(std::borrow::Cow::Borrowed(e.as_ref()))
+                        }
+                        PortConnection::Named { expr: Some(e), .. } => {
+                            Some(std::borrow::Cow::Borrowed(e.as_ref()))
+                        }
+                        PortConnection::NamedIdent { actual, bound, .. } => Some(
+                            std::borrow::Cow::Owned(PortConnection::ident_expr(actual, *bound)),
+                        ),
                         _ => None,
                     })
                     .collect();
-                let terms: Vec<(&'a Expression, c_int)> = exprs
+                let terms: Vec<(&Expression, c_int)> = exprs
                     .iter()
                     .enumerate()
-                    .map(|(i, e)| (*e, if i == 0 { c::OUTPUT } else { c::INPUT }))
+                    .map(|(i, e)| (e.as_ref(), if i == 0 { c::OUTPUT } else { c::INPUT }))
                     .collect();
                 let inputs = u.ports.len().saturating_sub(1) as u32;
                 self.primitive(
@@ -3446,7 +3453,7 @@ impl<'a> Builder<'a> {
         let scope_full = self.m.scopes[ctx.scope as usize].full.clone();
         let by_name_conn = conns.is_some_and(|(cs, _)| {
             cs.iter()
-                .any(|c| matches!(c, PortConnection::Named { .. } | PortConnection::Wildcard))
+                .any(|c| c.is_named() || matches!(c, PortConnection::Wildcard))
         });
         let wildcard =
             conns.is_some_and(|(cs, _)| cs.iter().any(|c| matches!(c, PortConnection::Wildcard)));
@@ -3471,20 +3478,28 @@ impl<'a> Builder<'a> {
                     let mut e: Option<Expression> = None;
                     let mut named = false;
                     for c in cs {
-                        if let PortConnection::Named {
-                            name,
-                            expr,
-                            implicit,
-                        } = c
-                        {
-                            if name.name == *pname {
+                        match c {
+                            PortConnection::Named {
+                                name,
+                                expr,
+                                implicit,
+                            } if name.name == *pname => {
                                 named = true;
                                 e = match expr {
-                                    Some(x) => Some(x.clone()),
+                                    Some(x) => Some((**x).clone()),
                                     None if *implicit => Some(ident_expr(pname)),
                                     None => None,
                                 };
                             }
+                            PortConnection::NamedIdent {
+                                name,
+                                actual,
+                                bound,
+                            } if name.name == *pname => {
+                                named = true;
+                                e = Some(PortConnection::ident_expr(actual, *bound));
+                            }
+                            _ => {}
                         }
                     }
                     if !named {
@@ -3493,7 +3508,7 @@ impl<'a> Builder<'a> {
                                 e = Some(ident_expr(pname));
                             }
                         } else if let Some(PortConnection::Ordered(Some(x))) = cs.get(i) {
-                            e = Some(x.clone());
+                            e = Some((**x).clone());
                         }
                     }
                     match e {
@@ -5110,6 +5125,32 @@ pub(super) fn handle(
                                 let ts = m.typespec_obj(td);
                                 out(Some(plain_obj_handle(m, ts)))
                             }
+                            // §38.11: the left and right range of an element
+                            // or sub-array are those of its own type, the
+                            // packed range of a vector element (`[31:0]` of
+                            // `logic [31:0] a [4]`) or the next unpacked
+                            // dimension of a sub-array. cocotb reads them for
+                            // every element it makes a handle for; a NULL here
+                            // made it read a value through a null handle.
+                            c::LEFT_RANGE | c::RIGHT_RANGE => {
+                                let Some(mut td) = obj_td(m, o) else {
+                                    return out(None);
+                                };
+                                for _ in 0..ix.len() {
+                                    if !td_is_array(m, td) {
+                                        // A bit has no range.
+                                        return out(None);
+                                    }
+                                    td = m.elem_td(td);
+                                }
+                                let w = (h.kind == VpiKind::Signal)
+                                    .then(|| sim.signal_widths.get(h.signal_id).copied())
+                                    .flatten();
+                                let r = range_ends(m, td, w);
+                                out(r.map(|(l, rr)| {
+                                    int_const(if rel == c::LEFT_RANGE { l } else { rr })
+                                }))
+                            }
                             _ => None,
                         };
                     }
@@ -5976,6 +6017,21 @@ fn op_type(e: &Expression) -> c_int {
 /// Integer properties. For a model scope or object every property is
 /// answered here (`vpiUndefined` when it does not apply); for other handles
 /// `None` leaves the call to the flat-table code.
+/// §37.3: definition metadata remains available in a compiled design.
+pub(super) fn default_net_type(sim: &Simulator, instance: isize) -> Option<c_int> {
+    let kind = if instance < 0 {
+        sim.module.default_net_type
+    } else {
+        let def = &sim.module.instances.get(instance as usize)?.def_name;
+        sim.module
+            .default_net_types
+            .get(def.as_str())
+            .copied()
+            .unwrap_or(Some(NetType::Wire))
+    };
+    Some(kind.map_or(c::NONE_NET, Builder::net_type_code))
+}
+
 /// The properties answered without the simulator: the location of a
 /// `$systf` call, its constant arguments and an iterator (none the model
 /// knows), and those of the objects made on the fly.

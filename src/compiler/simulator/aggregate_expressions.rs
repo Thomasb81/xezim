@@ -8,6 +8,82 @@ use crate::{log_eprintln as eprintln, log_println as println};
 /// dropped and rebuilt.
 pub(super) const CLASS_PROP_MEMO_CAP: usize = 1 << 16;
 
+/// §23.10: the parameters a declaration in an instance scope sees, read
+/// through the design-wide table: a name `X` is the innermost enclosing
+/// scope's `<scope>.X`, else the table's own `X`. These are the bindings the
+/// table has with every enclosing scope's parameters laid on it, outermost
+/// first, under their names relative to that scope (`u.g.L` is `g.L` for
+/// `u`, `L` for `u.g`), without a copy of the table per instance.
+pub(super) struct DeclScopeParams<'a> {
+    table: &'a HashMap<String, Value>,
+    scope: &'a DeclScope,
+    /// The `<scope>.<name>` probe, reused across lookups.
+    key: std::cell::RefCell<String>,
+    /// `Simulator::decl_param_rows`.
+    rows: &'a std::cell::Cell<u64>,
+}
+
+impl DeclScopeParams<'_> {
+    #[inline]
+    fn count(&self, rows: usize) {
+        self.rows.set(self.rows.get().saturating_add(rows as u64));
+    }
+
+    /// The bindings as one table, for a caller that reads the whole table.
+    fn flat(&self) -> &HashMap<String, Value> {
+        self.scope.flat.get_or_init(|| {
+            self.count(self.table.len() * (1 + self.scope.owners.len()));
+            let mut flat = self.table.clone();
+            for &end in self.scope.owners.iter().rev() {
+                let scope = &self.scope.prefix[..end];
+                for (k, v) in self.table {
+                    if let Some(rest) = k.strip_prefix(scope).and_then(|r| r.strip_prefix('.')) {
+                        flat.insert(rest.to_string(), v.clone());
+                    }
+                }
+            }
+            flat
+        })
+    }
+}
+
+impl super::elaborate::ParamLookup for DeclScopeParams<'_> {
+    fn get(&self, key: &str) -> Option<&Value> {
+        if let Some(flat) = self.scope.flat.get() {
+            return flat.get(key);
+        }
+        let mut probe = self.key.borrow_mut();
+        for &end in self.scope.owners.iter() {
+            probe.clear();
+            probe.push_str(&self.scope.prefix[..end]);
+            probe.push('.');
+            probe.push_str(key);
+            self.count(1);
+            if let Some(v) = self.table.get(probe.as_str()) {
+                return Some(v);
+            }
+        }
+        self.count(1);
+        self.table.get(key)
+    }
+
+    fn keys(&self) -> HashSet<&str> {
+        self.flat().keys().map(String::as_str).collect()
+    }
+
+    fn rows(&self) -> Vec<(&str, &Value)> {
+        self.flat().iter().map(|(k, v)| (k.as_str(), v)).collect()
+    }
+
+    fn as_hashmap_base(&self) -> Option<&HashMap<String, Value>> {
+        self.scope.flat.get()
+    }
+
+    fn to_hashmap(&self) -> std::borrow::Cow<'_, HashMap<String, Value>> {
+        std::borrow::Cow::Borrowed(self.flat())
+    }
+}
+
 impl Simulator {
     /// §7.4.1: bit offset of ELEMENT `idx` of the packed multi-D signal
     /// `name`, normalized against the declared outer dimension — a descending
@@ -32,11 +108,207 @@ impl Simulator {
         handle: usize,
         prop: &str,
     ) -> Option<Vec<(i64, i64)>> {
-        let key = (handle, prop.to_string());
+        self.class_prop_packed_dims_cached(handle, prop, 2)
+    }
+
+    /// §12.7.3: the same walk as [`class_prop_packed_dims`], but a property
+    /// with a LONE packed dimension (`bit [15:0] row`) reports it too. A
+    /// procedural `foreach (row[i])` over such a member iterates that
+    /// dimension's declared range; the two-dimension minimum of
+    /// [`class_prop_packed_dims`] serves element selects (`d[0][0]`), which a
+    /// lone dimension never needs — the value paths already bit-select the
+    /// whole property value.
+    pub(super) fn class_prop_packed_dims_min1(
+        &self,
+        handle: usize,
+        prop: &str,
+    ) -> Option<Vec<(i64, i64)>> {
+        self.class_prop_packed_dims_cached(handle, prop, 1)
+    }
+
+    /// §12.7.3: the PACKED dimensions of an UNPACKED-array property's ELEMENT
+    /// (`bit [7:0] row [4]` → `[7:0]`; `bit [3:0][7:0] row [4]` →
+    /// `[[3:0], [7:0]]`) — the dimensions the loop variables of a
+    /// multi-variable `foreach (row[i, j])` walk after the member's unpacked
+    /// ones. Unlike [`class_prop_packed_dims_min1`] this does not decline
+    /// unpacked members (their index selects the element whose packed
+    /// dimensions are asked for here) nor skip the type-query fallback for
+    /// queue/associative ones (a `bit [7:0] row [$]` element is still a
+    /// packed vector). Uncached: the memo is keyed by the minimum-dimension
+    /// count, and this walk's answers for `min_dims == 1` differ from
+    /// [`class_prop_packed_dims_min1`]'s.
+    pub(super) fn class_prop_elem_packed_dims(
+        &self,
+        handle: usize,
+        prop: &str,
+    ) -> Option<Vec<(i64, i64)>> {
+        let cn = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_ref())
+            .map(|i| i.class_name.clone())?;
+        let mut cur = Some(cn);
+        while let Some(c) = cur {
+            let cd = self.module.classes.get(&c)?;
+            if let Some(dt) = cd.property_types.get(prop) {
+                let bound = self.bind_type_params_in(dt, &|n| self.obj_type_param(handle, &c, n));
+                let bdt = bound.as_ref().unwrap_or(dt);
+                if let Some(dims) = super::elaborate::packed_full_dims_chained(
+                    bdt,
+                    &self.module.parameters,
+                    &self.module.typedef_types,
+                ) {
+                    return Some(dims);
+                }
+                let q = super::elaborate::type_query_dims_of(
+                    bdt,
+                    Some(&self.module.parameters),
+                    Some(&self.module.typedefs),
+                    Some(&self.module.typedef_types),
+                );
+                if !q.dims.is_empty() {
+                    return Some(q.dims);
+                }
+                // #1331: the element's packed range may be written with a
+                // class VALUE parameter (`class c #(int W = 8); bit [W-1:0]
+                // row [4]`), which the module table cannot resolve. Retry with
+                // the object's class parameters overlaid — both walks above
+                // already failed, so this only answers members whose bounds
+                // were previously unresolvable.
+                if let Some(ext) = self.class_param_extended(handle, &c) {
+                    if let Some(dims) = super::elaborate::packed_full_dims_chained(
+                        bdt,
+                        &ext,
+                        &self.module.typedef_types,
+                    ) {
+                        return Some(dims);
+                    }
+                    let q = super::elaborate::type_query_dims_of(
+                        bdt,
+                        Some(&ext),
+                        Some(&self.module.typedefs),
+                        Some(&self.module.typedef_types),
+                    );
+                    if !q.dims.is_empty() {
+                        return Some(q.dims);
+                    }
+                }
+                // §7.4.1: a packed ARRAY of packed structs element
+                // (`cand_t [0:2] rows [4]`): the array dimensions alone.
+                let su = self.packed_struct_with_dims(bdt)?;
+                if !su.packed || su.dimensions.is_empty() {
+                    return None;
+                }
+                return Self::packed_range_bounds(&su.dimensions, &self.module.parameters);
+            }
+            cur = cd.extends.clone();
+        }
+        None
+    }
+
+    /// §12.7.3 / #1331: the module parameter table EXTENDED with
+    /// the class VALUE parameters in scope for `class` as seen from
+    /// `handle`'s object. `class row_param #(int W = 16); bit [W-1:0] row;`
+    /// declares `W` on the CLASS, and the packed-range walkers hand
+    /// `const_eval_i64_with_params` the MODULE table, so the bound never
+    /// resolves, the walk reports no dimensions, and a `foreach (row[i])`
+    /// over the member ran exactly one iteration — while the same `foreach`
+    /// over a literal `[15:0]` member, and a counted `for` over this one,
+    /// were both fine. The specialization is the INSTANCE's
+    /// (`ClassInstance::spec`): the object decides whether `W` is 16 or 8,
+    /// not the lexical context, so an `#(8)` object is not sized from the
+    /// `#(16)` default. The executing method's lexical spec is the fallback
+    /// for objects constructed without a captured spec. Same
+    /// argument-then-default walk as `class_parameter_value`, keyed by the
+    /// object instead of the lexical scope.
+    fn class_param_extended(&self, handle: usize, class: &str) -> Option<HashMap<String, Value>> {
+        let inst = self.heap.get(handle)?.as_ref()?;
+        let leaf = inst.class_name.clone();
+        let spec = inst.spec.clone().or_else(|| {
+            let lex = self.lexical_value_spec()?;
+            (lex.0 == leaf).then_some(lex)
+        });
+        let (base, sig) = spec.unwrap_or_else(|| (leaf.clone(), String::new()));
+        let arg_value = |arg: &str| -> Option<Value> {
+            let (negative, body) = match arg.trim().strip_prefix('-') {
+                Some(body) => (true, body),
+                None => (false, arg.trim()),
+            };
+            let mut value = self.eval_number(&Self::parse_spec_number(body)?);
+            if negative {
+                value.is_signed = true;
+                value = value.negate();
+            }
+            Some(value)
+        };
+        let mut params = self.module.parameters.clone();
+        let mut scopes = self.class_parameter_scopes(class);
+        scopes.reverse();
+        for scope in scopes {
+            let def = self.module.classes.get(scope)?;
+            let scope_sig = if scope == base {
+                sig.clone()
+            } else {
+                self.ancestor_spec(&base, &sig, scope).unwrap_or_default()
+            };
+            let args = Self::split_spec_args(&scope_sig);
+            // A class parameter SHADOWS a same-named module constant rather
+            // than inheriting it, so drop both kinds of name from the table
+            // before recomputing this scope's own bindings.
+            for tp in def.type_param_names.iter() {
+                params.remove(tp);
+            }
+            for (name, _) in def.param_defaults.iter() {
+                params.remove(name);
+            }
+            let mut supplied: Vec<&str> = Vec::new();
+            for (index, name) in def.param_order.iter().enumerate() {
+                if let Some(arg) = args.get(index).filter(|a| !a.trim().is_empty()) {
+                    supplied.push(name.as_str());
+                    if let Some(value) = arg_value(arg) {
+                        params.insert(name.clone(), value);
+                    }
+                }
+            }
+            // A default may reference a SIBLING parameter (`#(int W, int H =
+            // W * 2)`), so walk the defaults to a fixed point.
+            for _ in 0..def.param_defaults.len() {
+                let mut changed = false;
+                for (name, initializer) in def.param_defaults.iter() {
+                    if supplied.contains(&name.as_str()) || params.contains_key(name) {
+                        continue;
+                    }
+                    let Some(initializer) = initializer else {
+                        continue;
+                    };
+                    if let Some(value) =
+                        super::elaborate::const_eval_i64_with_params(initializer, Some(&params))
+                    {
+                        let mut value = Value::from_u64(value as u64, 64);
+                        value.is_signed = true;
+                        params.insert(name.clone(), value);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        Some(params)
+    }
+
+    fn class_prop_packed_dims_cached(
+        &self,
+        handle: usize,
+        prop: &str,
+        min_dims: usize,
+    ) -> Option<Vec<(i64, i64)>> {
+        let key = (handle, prop.to_string(), min_dims);
         if let Some(cached) = self.class_prop_dims_memo.borrow().get(&key) {
             return cached.clone();
         }
-        let r = self.class_prop_packed_dims_uncached(handle, prop);
+        let r = self.class_prop_packed_dims_uncached(handle, prop, min_dims);
         let mut memo = self.class_prop_dims_memo.borrow_mut();
         // Keyed per object: a long run allocates objects without bound.
         if memo.len() >= CLASS_PROP_MEMO_CAP {
@@ -50,6 +322,7 @@ impl Simulator {
         &self,
         handle: usize,
         prop: &str,
+        min_dims: usize,
     ) -> Option<Vec<(i64, i64)>> {
         let cn = self
             .heap
@@ -76,7 +349,69 @@ impl Simulator {
                     &self.module.parameters,
                     &self.module.typedef_types,
                 ) {
-                    return if dims.len() >= 2 { Some(dims) } else { None };
+                    return if dims.len() >= min_dims {
+                        Some(dims)
+                    } else {
+                        None
+                    };
+                }
+                // §12.7.3: `packed_full_dims_chained` reports None for a
+                // LONE packed dimension (an ordinary vector, per the
+                // bit-range convention in its own comment), but a
+                // procedural `foreach (row[i])` over `bit [15:0] row`
+                // iterates that dimension's declared range. The §20.7
+                // type-query walk reports a lone dimension — and an atom's
+                // implicit one (`int`, `byte`) — without that convention,
+                // so take whatever it finds when it meets the caller's
+                // minimum. A property with an UNPACKED dimension never
+                // gets this fallback: its single-variable `foreach`
+                // iterates the COLLECTION (queue, dynamic, associative),
+                // which the collection arms own; `array_properties` and
+                // `array_nd_properties` already returned above.
+                if !cd.queue_properties.contains_key(prop)
+                    && !cd.assoc_properties.contains_key(prop)
+                {
+                    let q = super::elaborate::type_query_dims_of(
+                        bdt,
+                        Some(&self.module.parameters),
+                        Some(&self.module.typedefs),
+                        Some(&self.module.typedef_types),
+                    );
+                    if q.dims.len() >= min_dims {
+                        return Some(q.dims);
+                    }
+                }
+                // #1331: the range may be written with a class VALUE
+                // parameter (`class row_param #(int W = 16); bit [W-1:0]
+                // row;`), which the module table alone cannot resolve — both
+                // walks above came back empty for such a member, and the
+                // `foreach (row[i])` that asks this question then fell back to
+                // a single iteration. Retry with the object's own class
+                // parameters overlaid, so `#(8)` and `#(16)` objects of one
+                // class each get their declared width.
+                if let Some(ext) = self.class_param_extended(handle, &c) {
+                    if let Some(dims) = super::elaborate::packed_full_dims_chained(
+                        bdt,
+                        &ext,
+                        &self.module.typedef_types,
+                    ) {
+                        if dims.len() >= min_dims {
+                            return Some(dims);
+                        }
+                    }
+                    if !cd.queue_properties.contains_key(prop)
+                        && !cd.assoc_properties.contains_key(prop)
+                    {
+                        let q = super::elaborate::type_query_dims_of(
+                            bdt,
+                            Some(&ext),
+                            Some(&self.module.typedefs),
+                            Some(&self.module.typedef_types),
+                        );
+                        if q.dims.len() >= min_dims {
+                            return Some(q.dims);
+                        }
+                    }
                 }
                 // §7.4.1: a packed ARRAY of packed structs (`cand_t [0:2] a`):
                 // the array dimensions alone — the struct is the element, so
@@ -435,6 +770,195 @@ impl Simulator {
             expr.kind,
             ExprKind::Index { .. } | ExprKind::MemberAccess { .. } | ExprKind::Paren(_)
         ) || matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() > 1)
+    }
+
+    /// §7.4.1/§11.5.1: the declared range `(left, right)` of `name` when the
+    /// innermost call frame holds it as a plain one-dimensional packed vector
+    /// (a task or function local, formal or return variable): the leftmost
+    /// bound labels the most significant bit, so `n[0]` of `reg [0:7] n` is
+    /// bit 7 and `n[1]` of `reg [8:1] n` is bit 0. A declaration that
+    /// registered no range is `[w-1:0]`. None for a name the frame does not
+    /// hold and for a real, string, collection, packed array or struct,
+    /// whose selects keep their own paths. The frame's variable hides a
+    /// design variable of its name, whose range belongs to the design.
+    pub(super) fn frame_vector_range(&self, name: &str) -> Option<(i64, i64)> {
+        let cur = self.local_stack.last()?.get(name)?;
+        if cur.is_real || cur.width == 0 {
+            return None;
+        }
+        let m = &self.module;
+        if m.packed_signal_elem_widths.contains_key(name)
+            || m.packed_struct_fields.contains_key(name)
+            || m.arrays.contains_key(name)
+            || m.dynamic_arrays.contains(name)
+            || m.associative_arrays.contains_key(name)
+            || m.queue_vars.contains(name)
+            || self.dyn_name_lookup(name).is_some()
+            || self.frame_name_is_string(name)
+        {
+            return None;
+        }
+        match m.packed_full_dims.get(name).map(|d| d.as_slice()) {
+            None => Some((cur.width as i64 - 1, 0)),
+            Some(&[(l, r)]) if l.abs_diff(r) + 1 == u64::from(cur.width) => Some((l, r)),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether the frame variable `name` has a 2-state declared type
+    /// (§6.11.2: it stores and reads x/z bits as 0).
+    fn frame_var_two_state(&self, name: &str) -> bool {
+        self.module.var_decl_types.get(name).is_some_and(|dt| {
+            super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types)
+        })
+    }
+
+    /// The physical bits `[lo, hi]` a bit-select (`right` is None) or a
+    /// part-select of a vector declared `range` names, from its labels
+    /// (§11.5.1: `b +: w` is labels b..b+w-1, `b -: w` is b-w+1..b); bits
+    /// outside the vector are included, to be dropped by the caller. None
+    /// when a bound is x/z or an indexed width is not positive: the select
+    /// then names no bits.
+    fn frame_select_bits(
+        &mut self,
+        range: (i64, i64),
+        kind: Option<RangeKind>,
+        left: &Expression,
+        right: Option<&Expression>,
+    ) -> Option<(i64, i64)> {
+        let a = self.eval_expr(left).to_index()?;
+        let b = match (kind, right) {
+            (Some(kind), Some(right)) => {
+                let n = self.eval_expr(right).to_index()?;
+                match kind {
+                    RangeKind::Constant => n,
+                    RangeKind::IndexedUp if n > 0 => a.checked_add(n - 1)?,
+                    RangeKind::IndexedDown if n > 0 => a.checked_sub(n - 1)?,
+                    _ => return None,
+                }
+            }
+            _ => a,
+        };
+        let (pa, pb) = (
+            super::event_bits::label_to_phys(range, a),
+            super::event_bits::label_to_phys(range, b),
+        );
+        Some((pa.min(pb), pa.max(pb)))
+    }
+
+    /// §7.4.1/§11.5.1: read a bit-select (`right` is None) or a part-select
+    /// of a plain vector the innermost call frame holds, at the bits its
+    /// declared range labels (`frame_vector_range`). Bits outside the vector
+    /// read x, or 0 in a 2-state variable. None when `base` is not such a
+    /// variable.
+    pub(super) fn frame_vector_select_read(
+        &mut self,
+        base: &Expression,
+        kind: Option<RangeKind>,
+        left: &Expression,
+        right: Option<&Expression>,
+    ) -> Option<Value> {
+        let ExprKind::Ident(h) = &base.kind else {
+            return None;
+        };
+        let name = self.frame_bound_bare_name(h)?;
+        let range = self.frame_vector_range(name)?;
+        let w = match self.frame_select_bits(range, kind, left, right) {
+            Some((lo, hi)) => {
+                let cur = self.frame_get(name)?;
+                let v = cur.range_select_signed(hi, lo);
+                if v.has_xz() && (lo < 0 || hi >= i64::from(cur.width)) {
+                    // Out-of-range bits read as the variable's default.
+                    if self.frame_var_two_state(name) {
+                        let cur = self.local_stack.last()?.get(name)?;
+                        let mut z = Value::zero(v.width);
+                        let first = lo.max(0);
+                        let last = hi.min(i64::from(cur.width) - 1);
+                        if first <= last {
+                            z.copy_bits_from(
+                                (first - lo) as usize,
+                                cur,
+                                first as usize,
+                                (last - first + 1) as usize,
+                            );
+                        }
+                        return Some(z);
+                    }
+                }
+                return Some(v);
+            }
+            None => match (kind, right) {
+                // §11.5.1: an x/z bound reads x at the select's width; an
+                // indexed width is a constant expression.
+                (Some(RangeKind::Constant), _) | (None, _) => 1,
+                (Some(_), Some(r)) => self
+                    .eval_expr(r)
+                    .to_index()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1),
+                (Some(_), None) => 1,
+            },
+        };
+        Some(if self.frame_var_two_state(name) {
+            Value::zero(w)
+        } else {
+            Value::new(w)
+        })
+    }
+
+    /// §7.4.1/§11.5.1: write `val` through a bit-select (`right` is None) or
+    /// a part-select of a plain vector the innermost call frame holds, at the
+    /// bits its declared range labels (`frame_vector_range`). The write arms
+    /// below resolve the label against the design's range tables, which hold
+    /// module variables only, so `n[0] = 1'b1` on a local `reg [0:7] n` set
+    /// bit 0 instead of bit 7, and a local beside a same-named design
+    /// variable wrote that variable. Bits outside the vector, and a select
+    /// with an x/z bound, write nothing. None when `base` is not such a
+    /// variable.
+    pub(super) fn frame_vector_select_write(
+        &mut self,
+        base: &Expression,
+        kind: Option<RangeKind>,
+        left: &Expression,
+        right: Option<&Expression>,
+        val: &Value,
+    ) -> Option<bool> {
+        let ExprKind::Ident(h) = &base.kind else {
+            return None;
+        };
+        let name = self.frame_bound_bare_name(h)?;
+        let range = self.frame_vector_range(name)?;
+        let Some((lo, hi)) = self.frame_select_bits(range, kind, left, right) else {
+            return Some(false);
+        };
+        let n = u32::try_from(hi - lo + 1).ok()?;
+        let mut v = if val.is_real {
+            Self::real_to_int(val.to_f64(), n)
+        } else {
+            val.resize_for_assign(n)
+        };
+        // §6.11.2: a 2-state variable stores x/z bits as 0.
+        if v.has_xz() && self.frame_var_two_state(name) {
+            v = v.to_two_state();
+        }
+        let width = i64::from(self.local_stack.last()?.get(name)?.width);
+        let (first, last) = (lo.max(0), hi.min(width - 1));
+        if first > last {
+            return Some(false);
+        }
+        let changed = self.local_stack.last_mut()?.get_mut(name)?.copy_bits_from(
+            first as usize,
+            &v,
+            (first - lo) as usize,
+            (last - first + 1) as usize,
+        );
+        // §6.21: a static local's live cell takes the write too.
+        if changed && let Some(key) = self.packed_local_static_key(name) {
+            let cur = self.local_stack.last()?.get(name)?.clone();
+            self.static_local_vars.insert(key, cur);
+        }
+        Some(changed)
     }
 
     /// A select of a select of a variable the innermost call frame owns (a
@@ -1033,61 +1557,80 @@ impl Simulator {
         self.declared_packed_type_in(dt, &self.module.parameters)
     }
 
-    /// §23.10: the parameter table a declaration stored under `name` is sized
-    /// against. A declaration inside an instantiated module names ITS
-    /// parameters bare (`s_t [N-1:0] par`), while the design-wide table keys
-    /// them by instance (`u.N`); evaluating the declaration against that table
-    /// misses `N` (or hits an unrelated top-level `N`). Overlay every
-    /// parameter of the signal's instance path — outer scopes first, so a
-    /// generate block's or the instance's own binding wins — on the table.
-    /// `None` for a top-scope name or a prefix that owns no parameters.
-    pub(super) fn decl_param_scope(
-        &self,
-        name: &str,
-    ) -> Option<std::rc::Rc<HashMap<String, Value>>> {
+    /// §23.10: the scope a declaration stored under `name` is sized in. A
+    /// declaration inside an instantiated module names ITS parameters bare
+    /// (`s_t [N-1:0] par`), while the design-wide table keys them by instance
+    /// (`u.N`); evaluating the declaration against that table misses `N` (or
+    /// hits an unrelated top-level `N`). `decl_scope_params` reads the
+    /// declaration's names in this scope. `None` for a top-scope name or a
+    /// prefix none of whose scopes has a parameter.
+    pub(super) fn decl_param_scope(&self, name: &str) -> Option<DeclScope> {
         let (prefix, _) = name.rsplit_once('.')?;
-        if let Some((cached, scope)) = self.decl_param_scope_cache.borrow().as_ref()
-            && cached == prefix
+        let mut cache = self.decl_param_scope_cache.borrow_mut();
+        let cache = &mut *cache;
+        if let Some((last, scope)) = &cache.last
+            && last == prefix
         {
             return scope.clone();
         }
-        // Every enclosing scope of the prefix, outermost first: `u.g.par`
-        // sees `u.N` as `N` and a generate-block constant `u.g.L` as `L`.
-        let scopes: Vec<&str> = prefix
-            .match_indices('.')
-            .map(|(i, _)| &prefix[..i])
-            .chain(std::iter::once(prefix))
-            .collect();
-        let mut overlay: Vec<(usize, &str, &Value)> = Vec::new();
-        for (k, v) in &self.module.parameters {
-            for (depth, scope) in scopes.iter().enumerate() {
-                if let Some(rest) = k.strip_prefix(scope).and_then(|r| r.strip_prefix('.')) {
-                    overlay.push((depth, rest, v));
+        // One pass over the table, once: a scope is looked up for every
+        // evaluation of a select into an instance's packed declaration, and
+        // a scan of the table per scope was quadratic in the design's size.
+        let owners = cache.owners.get_or_insert_with(|| {
+            self.count_decl_param_rows(self.module.parameters.len());
+            let mut owners: HashSet<String> = HashSet::default();
+            for key in self.module.parameters.keys() {
+                for (i, _) in key.match_indices('.') {
+                    if !owners.contains(&key[..i]) {
+                        owners.insert(key[..i].to_string());
+                    }
                 }
             }
-        }
-        let scope = if overlay.is_empty() {
-            None
-        } else {
-            // Innermost last, so its binding wins over an outer same-named one.
-            overlay.sort_by_key(|(depth, ..)| *depth);
-            let mut params = self.module.parameters.clone();
-            for (_, bare, v) in overlay {
-                params.insert(bare.to_string(), v.clone());
-            }
-            Some(std::rc::Rc::new(params))
-        };
-        *self.decl_param_scope_cache.borrow_mut() = Some((prefix.to_string(), scope.clone()));
+            owners
+        });
+        // The enclosing scopes of the prefix that have parameters, innermost
+        // first: `u.g.par` sees a generate-block constant `u.g.L` as `L` and
+        // `u.N` as `N`, and the innermost binding of a name wins.
+        let found: Vec<usize> = prefix
+            .match_indices('.')
+            .map(|(i, _)| i)
+            .chain(std::iter::once(prefix.len()))
+            .rev()
+            .filter(|&end| owners.contains(&prefix[..end]))
+            .collect();
+        let scope = (!found.is_empty()).then(|| DeclScope {
+            prefix: prefix.into(),
+            owners: found.into(),
+            flat: Default::default(),
+        });
+        cache.last = Some((prefix.to_string(), scope.clone()));
         scope
     }
 
-    pub(super) fn declared_packed_type_in(
+    /// §23.10: the parameters a declaration in `scope` is sized against.
+    pub(super) fn decl_scope_params<'a>(&'a self, scope: &'a DeclScope) -> DeclScopeParams<'a> {
+        DeclScopeParams {
+            table: &self.module.parameters,
+            scope,
+            key: std::cell::RefCell::new(String::new()),
+            rows: &self.decl_param_rows,
+        }
+    }
+
+    /// Add `rows` parameter-table rows to the `decl_param_rows` work count.
+    #[inline]
+    fn count_decl_param_rows(&self, rows: usize) {
+        self.decl_param_rows
+            .set(self.decl_param_rows.get().saturating_add(rows as u64));
+    }
+
+    pub(super) fn declared_packed_type_in<P: super::elaborate::ParamLookup>(
         &self,
         dt: &DataType,
-        params: &HashMap<String, Value>,
+        params: &P,
     ) -> Option<(DataType, Vec<(i64, i64)>, u32)> {
         let width =
-            super::elaborate::resolve_type_width(dt, Some(params), Some(&self.module.typedefs));
+            super::elaborate::resolve_type_width_env(dt, Some(params), Some(&self.module.typedefs));
         if width == 0 {
             return None;
         }
@@ -1107,8 +1650,8 @@ impl Simulator {
                         return None;
                     };
                     dimensions.push((
-                        super::elaborate::const_eval_i64_with_params(left, Some(params))?,
-                        super::elaborate::const_eval_i64_with_params(right, Some(params))?,
+                        super::elaborate::const_eval_i64_with_params_env(left, Some(params))?,
+                        super::elaborate::const_eval_i64_with_params_env(right, Some(params))?,
                     ));
                 }
                 su.dimensions.clear();
@@ -1171,15 +1714,31 @@ impl Simulator {
                 {
                     (h.path[0].name.name.clone(), None, member.name.clone())
                 } else {
-                    let handle = match &recv.kind {
-                        ExprKind::This => self.this_stack.last().copied().flatten()?,
-                        ExprKind::Ident(h) if h.path.len() == 1 => {
-                            self.eval_ident_handle(&h.path[0].name.name)?
-                        }
+                    let (handle, var, resolved) = match &recv.kind {
+                        ExprKind::This => (
+                            self.this_stack.last().copied().flatten()?,
+                            Some("this".to_string()),
+                            None,
+                        ),
+                        ExprKind::Ident(h) if h.path.len() == 1 => (
+                            self.eval_ident_handle(&h.path[0].name.name)?,
+                            Some(h.path[0].name.name.clone()),
+                            Some(self.resolve_hier_name(h).into_owned()),
+                        ),
                         _ => return None,
                     };
-                    let (class, spec) =
-                        self.static_member_target(handle, None, None, &member.name)?;
+                    if var.as_deref() == Some("this")
+                        && let Some(ctx) = self.lexical_class()
+                        && !self.member_is_static_prop(&ctx, &member.name)
+                    {
+                        return None;
+                    }
+                    let (class, spec) = self.static_member_target(
+                        handle,
+                        var.as_deref(),
+                        resolved.as_deref(),
+                        &member.name,
+                    )?;
                     (class, spec, member.name.clone())
                 }
             }
@@ -1217,13 +1776,43 @@ impl Simulator {
                 offset: 0,
                 width,
                 dimensions,
-                element_type,
+                element_type: std::rc::Rc::new(element_type),
                 unpacked: 0,
+                invalid: false,
+                from_unpacked: false,
             })
         })();
         Some(match access {
             Some(value) => DeclaredStaticAccess::Packed(value),
             None => DeclaredStaticAccess::Other,
+        })
+    }
+
+    /// §23.2.2.3, §7.4.1: the type of a packed vector whose declaration is
+    /// not on file, from the dimensions elaboration recorded for it. An ANSI
+    /// port of an instantiated module (`output logic [0:0][31:1] f`) is
+    /// registered with its dimensions and width but no declared type, so its
+    /// nested selects missed the declaration walk below and took the generic
+    /// select path. For a plain vector those dimensions are all the type has.
+    fn recorded_vector_type(&self, name: &str) -> Option<DataType> {
+        let dims = self.module.packed_full_dims.get(name)?;
+        let id = *self.signal_name_to_id.get(name)?;
+        let mut total: u64 = 1;
+        for &(l, r) in dims {
+            total = total.checked_mul(l.abs_diff(r) + 1)?;
+        }
+        if dims.len() < 2 || total != u64::from(self.signal_widths[id]) {
+            return None;
+        }
+        Some(DataType::IntegerVector {
+            kind: if self.module.two_state_signals.contains(name) {
+                crate::ast::types::IntegerVectorType::Bit
+            } else {
+                crate::ast::types::IntegerVectorType::Logic
+            },
+            signing: self.signal_signed[id].then_some(crate::ast::types::Signing::Signed),
+            dimensions: Vec::new(),
+            span: crate::ast::Span::dummy(),
         })
     }
 
@@ -1286,7 +1875,40 @@ impl Simulator {
                 if self.is_associative_array(&name) {
                     return None;
                 }
-                let dt = self.module.var_decl_types.get(&name)?;
+                // §7.2.1, §7.4.3: a packed struct member spelled as one
+                // hierarchical name (`s.m`) has no declaration of its own;
+                // walk it as the member access it is, so a slice below an
+                // index into it (`s.m[1][2:1]`) selects whole elements. It
+                // fell to the generic select, which read the labels as bits.
+                if h.path.len() >= 2 && !self.module.var_decl_types.contains_key(&name) {
+                    for split in (1..h.path.len()).rev() {
+                        let mut head = h.clone();
+                        head.path.truncate(split);
+                        head.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                        head.cached_resolved_name = crate::ast::cache::NameCache::new();
+                        let mut chain = Expression::new(ExprKind::Ident(head), expr.span);
+                        for seg in &h.path[split..] {
+                            chain = Expression::new(
+                                ExprKind::MemberAccess {
+                                    expr: Box::new(chain),
+                                    member: seg.name.clone(),
+                                },
+                                expr.span,
+                            );
+                        }
+                        if let Some(access) = self.declared_packed_access(&chain) {
+                            return Some(access);
+                        }
+                    }
+                }
+                let recorded_type;
+                let dt = match self.module.var_decl_types.get(&name) {
+                    Some(dt) => dt,
+                    None => {
+                        recorded_type = self.recorded_vector_type(&name)?;
+                        &recorded_type
+                    }
+                };
                 // §23.10: a declaration inside an instantiated module sizes its
                 // dimensions with THAT instance's parameters, which the
                 // design-wide table keys as `<inst>.N`. Evaluated against that
@@ -1296,7 +1918,9 @@ impl Simulator {
                 // the array (#816). Size the declaration in its own scope.
                 let scope = self.decl_param_scope(&name);
                 let (element_type, mut dimensions, mut width) = match &scope {
-                    Some(params) => self.declared_packed_type_in(dt, params)?,
+                    Some(scope) => {
+                        self.declared_packed_type_in(dt, &self.decl_scope_params(scope))?
+                    }
                     None => self.declared_packed_type(dt)?,
                 };
                 // Elaboration recorded a vector's dimensions per instance;
@@ -1311,7 +1935,7 @@ impl Simulator {
                     for &(l, r) in recorded {
                         total = total.checked_mul(u32::try_from(l.abs_diff(r) + 1).ok()?)?;
                     }
-                    dimensions = recorded.clone();
+                    dimensions = recorded.to_vec();
                     width = total;
                 }
                 let unpacked = if let Some((dims, _)) = self.module.arrays_nd.get(&name) {
@@ -1346,8 +1970,10 @@ impl Simulator {
                     offset: 0,
                     width,
                     dimensions,
-                    element_type,
+                    element_type: std::rc::Rc::new(element_type),
                     unpacked,
+                    invalid: false,
+                    from_unpacked: unpacked > 0,
                 })
             }
             ExprKind::Paren(inner) => self.declared_packed_access(inner),
@@ -1356,14 +1982,38 @@ impl Simulator {
                     return None;
                 }
                 let mut access = self.declared_packed_access(base)?;
-                let index = self.eval_expr(index).to_index()?;
+                let idx = self.eval_expr(index).to_index();
                 if access.unpacked > 0
                     || self.module.dynamic_arrays.contains(&access.storage)
                     || self.module.queue_vars.contains(&access.storage)
                 {
-                    access.storage.push('[');
-                    Self::push_i64(&mut access.storage, index);
-                    access.storage.push(']');
+                    access.from_unpacked = true;
+                    if !access.invalid {
+                        match idx {
+                            Some(i) => {
+                                let in_bounds = if self.module.dynamic_arrays.contains(&access.storage)
+                                    || self.module.queue_vars.contains(&access.storage)
+                                {
+                                    i >= 0 && (i as u64) < self.get_queue_size(&access.storage)
+                                } else if access.unpacked == 1
+                                    && let Some(&(lo, hi, _)) =
+                                        self.module.arrays.get(&access.storage)
+                                {
+                                    i >= lo.min(hi) && i <= lo.max(hi)
+                                } else {
+                                    true
+                                };
+                                if in_bounds {
+                                    access.storage.push('[');
+                                    Self::push_i64(&mut access.storage, i);
+                                    access.storage.push(']');
+                                } else {
+                                    access.invalid = true;
+                                }
+                            }
+                            None => access.invalid = true,
+                        }
+                    }
                     access.unpacked = access.unpacked.saturating_sub(1);
                     return Some(access);
                 }
@@ -1372,15 +2022,23 @@ impl Simulator {
                     .first()
                     .copied()
                     .unwrap_or((access.width as i64 - 1, 0));
-                if index < left.min(right) || index > left.max(right) {
-                    return None;
-                }
                 let count = u32::try_from(left.abs_diff(right) + 1).ok()?;
                 if access.width % count != 0 {
                     return None;
                 }
                 access.width /= count;
                 access.is_signed = false;
+                if !access.dimensions.is_empty() {
+                    access.dimensions.remove(0);
+                }
+                if access.invalid {
+                    return Some(access);
+                }
+                let Some(index) = idx.filter(|&i| i >= left.min(right) && i <= left.max(right))
+                else {
+                    access.invalid = true;
+                    return Some(access);
+                };
                 let slot = if left >= right {
                     index - right
                 } else {
@@ -1389,9 +2047,6 @@ impl Simulator {
                 access.offset = access
                     .offset
                     .checked_add((slot as u32).checked_mul(access.width)?)?;
-                if !access.dimensions.is_empty() {
-                    access.dimensions.remove(0);
-                }
                 Some(access)
             }
             ExprKind::RangeSelect {
@@ -1414,8 +2069,61 @@ impl Simulator {
                     .first()
                     .copied()
                     .unwrap_or((access.width as i64 - 1, 0));
-                let a = self.eval_expr(left).to_index()?;
-                let b = self.eval_expr(right).to_index()?;
+                let count = u32::try_from(dl.abs_diff(dr) + 1).ok()?;
+                if access.width % count != 0 {
+                    return None;
+                }
+                let stride = access.width / count;
+                let a = self.eval_expr(left).to_index();
+                let b = self.eval_expr(right).to_index();
+                let invalid_range_width = || -> Option<u32> {
+                    let elems = match kind {
+                        RangeKind::Constant => {
+                            if let Some((a, b)) = a.zip(b) {
+                                u32::try_from(a.abs_diff(b) + 1).ok()?
+                            } else {
+                                let ca = a.or_else(|| {
+                                    super::elaborate::const_eval_i64_with_params(
+                                        left,
+                                        Some(&self.module.parameters),
+                                    )
+                                });
+                                let cb = b.or_else(|| {
+                                    super::elaborate::const_eval_i64_with_params(
+                                        right,
+                                        Some(&self.module.parameters),
+                                    )
+                                });
+                                ca.zip(cb)
+                                    .and_then(|(x, y)| u32::try_from(x.abs_diff(y) + 1).ok())
+                                    .unwrap_or(1)
+                            }
+                        }
+                        RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                            b.filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok())?
+                        }
+                    };
+                    elems.checked_mul(stride)
+                };
+                if access.invalid || a.is_none() || b.is_none() {
+                    let w = invalid_range_width()?;
+                    if w == 0 {
+                        return None;
+                    }
+                    access.invalid = true;
+                    access.is_signed = false;
+                    access.width = w;
+                    let elems = w / stride.max(1);
+                    if elems > 0 {
+                        if access.dimensions.is_empty() {
+                            access.dimensions.push((elems as i64 - 1, 0));
+                        } else {
+                            access.dimensions[0] = (elems as i64 - 1, 0);
+                        }
+                    }
+                    return Some(access);
+                }
+                let (a, b) = (a?, b?);
                 let (l, r) = match kind {
                     RangeKind::Constant => (a, b),
                     RangeKind::IndexedUp if b > 0 => {
@@ -1442,11 +2150,6 @@ impl Simulator {
                 {
                     return None;
                 }
-                let count = u32::try_from(dl.abs_diff(dr) + 1).ok()?;
-                if access.width % count != 0 {
-                    return None;
-                }
-                let stride = access.width / count;
                 access.is_signed = false;
                 let slot = if dl >= dr { r - dr } else { dr - r };
                 access.offset = access
@@ -1461,6 +2164,19 @@ impl Simulator {
                 Some(access)
             }
             ExprKind::MemberAccess { expr: base, member } => {
+                // §23.6, §27.4: a declaration under an indexed generate
+                // scope has a stored hierarchical name. A flattened member
+                // of an unpacked struct may also match that spelling, but
+                // must resolve through its own variable or call-frame root.
+                if Self::select_entered_member_shape(expr)
+                    && let Some(name) = self.constant_selected_storage(expr)
+                    && let Some((owner, _)) = name.rsplit_once('.')
+                    && !self.module.struct_members.contains_key(owner)
+                    && let Some(access) =
+                        self.declared_packed_access(&Self::flat_name_ident(name, expr.span))
+                {
+                    return Some(access);
+                }
                 if !self.class_member_names().statics.is_empty()
                     && let Some(access) = self.declared_static_packed_root(expr)
                 {
@@ -1473,43 +2189,52 @@ impl Simulator {
                 if access.unpacked != 0 || !access.dimensions.is_empty() {
                     return None;
                 }
-                let DataType::Struct(su) = &access.element_type else {
+                let DataType::Struct(su) = access.element_type.as_ref() else {
                     return None;
                 };
-                // Memoized per declaration position: the root variable, the
-                // offset and width already selected into it, and the member.
-                // (A source span alone is not unique across files.) Not for
-                // instance-parameterized or static roots.
-                let memo_key = (access.params.is_none()
+                // Memoized per declaration root + member + struct span/width:
+                // element indices in `storage` are stripped so large unpacked
+                // arrays of packed structs share one entry per member instead
+                // of allocating per element, and hits allocate nothing.
+                let root_base = access
+                    .storage
+                    .split('[')
+                    .next()
+                    .unwrap_or(&access.storage);
+                let can_memo = access.params.is_none()
                     && access.static_target.is_none()
-                    && !access.storage.is_empty())
-                .then(|| {
-                    (
-                        access.storage.clone(),
-                        access.offset,
-                        access.width,
-                        member.name.clone(),
-                    )
-                });
-                if let Some(memo_key) = &memo_key {
-                    if let Some(cached) = self.packed_struct_member_memo.borrow().get(memo_key) {
-                        if let Some((offset, width, is_signed, element, dimensions)) = cached {
-                            access.offset = access.offset.checked_add(*offset)?;
+                    && !root_base.is_empty()
+                    && !(su.span.start == 0 && su.span.end == 0);
+                let span_key = (su.span.start, su.span.end, access.width);
+                if can_memo
+                    && let Some(by_member) = self.packed_struct_member_memo.borrow().get(root_base)
+                    && let Some(entries) = by_member.get(member.name.as_str())
+                    && let Some((_, _, _, cached)) = entries
+                        .iter()
+                        .find(|&&(s, e, w, _)| s == span_key.0 && e == span_key.1 && w == span_key.2)
+                {
+                    return match cached {
+                        Some((offset, width, is_signed, element, dimensions)) => {
+                            if !access.invalid {
+                                access.offset = access.offset.checked_add(*offset)?;
+                            }
                             access.width = *width;
                             access.is_signed = *is_signed;
-                            access.dimensions = dimensions.clone();
-                            access.element_type = element.clone();
-                            return Some(access);
-                        } else {
-                            return None;
+                            access.dimensions = dimensions.to_vec();
+                            access.element_type = std::rc::Rc::clone(element);
+                            Some(access)
                         }
-                    }
+                        None => None,
+                    };
                 }
                 let mut remaining = access.width;
                 for m in &su.members {
                     // A member sized by the instance's parameters too.
                     let (element, dimensions, width) = match &access.params {
-                        Some(params) => self.declared_packed_type_in(&m.data_type, params)?,
+                        Some(scope) => self.declared_packed_type_in(
+                            &m.data_type,
+                            &self.decl_scope_params(scope),
+                        )?,
                         None => self.declared_packed_type(&m.data_type)?,
                     };
                     for d in &m.declarators {
@@ -1527,31 +2252,46 @@ impl Simulator {
                                 &m.data_type,
                                 &self.module.typedef_types,
                             );
-                            if let Some(memo_key) = memo_key {
-                                self.packed_struct_member_memo.borrow_mut().insert(
-                                    memo_key,
+                            let element_rc = std::rc::Rc::new(element);
+                            if can_memo {
+                                let dims_rc: std::rc::Rc<[(i64, i64)]> =
+                                    std::rc::Rc::from(dimensions.as_slice());
+                                let mut memo = self.packed_struct_member_memo.borrow_mut();
+                                let by_member = memo
+                                    .entry(root_base.into())
+                                    .or_default();
+                                let entries = by_member
+                                    .entry(member.name.as_str().into())
+                                    .or_default();
+                                entries.push((
+                                    span_key.0,
+                                    span_key.1,
+                                    span_key.2,
                                     Some((
                                         offset,
                                         width,
                                         is_signed,
-                                        element.clone(),
-                                        dimensions.clone(),
+                                        std::rc::Rc::clone(&element_rc),
+                                        dims_rc,
                                     )),
-                                );
+                                ));
                             }
-                            access.offset = access.offset.checked_add(offset)?;
+                            if !access.invalid {
+                                access.offset = access.offset.checked_add(offset)?;
+                            }
                             access.width = width;
                             access.is_signed = is_signed;
                             access.dimensions = dimensions;
-                            access.element_type = element;
+                            access.element_type = element_rc;
                             return Some(access);
                         }
                     }
                 }
-                if let Some(memo_key) = memo_key {
-                    self.packed_struct_member_memo
-                        .borrow_mut()
-                        .insert(memo_key, None);
+                if can_memo {
+                    let mut memo = self.packed_struct_member_memo.borrow_mut();
+                    let by_member = memo.entry(root_base.into()).or_default();
+                    let entries = by_member.entry(member.name.as_str().into()).or_default();
+                    entries.push((span_key.0, span_key.1, span_key.2, None));
                 }
                 None
             }
@@ -1560,48 +2300,65 @@ impl Simulator {
     }
 
     pub(super) fn needs_declared_packed_access(&self, expr: &Expression) -> bool {
-        match &expr.kind {
-            ExprKind::Index { expr: base, .. } | ExprKind::RangeSelect { expr: base, .. } => {
-                match &base.kind {
-                    ExprKind::MemberAccess { .. } => true,
-                    ExprKind::Index { .. } => {
-                        let mut root = base.as_ref();
-                        while let ExprKind::Index { expr, .. } = &root.kind {
-                            root = expr;
-                        }
-                        let ExprKind::Ident(h) = &root.kind else {
-                            return false;
-                        };
-                        let name = self
-                            .frame_bound_bare_name(h)
-                            .map(std::borrow::Cow::Borrowed)
-                            .unwrap_or_else(|| self.resolve_hier_name(h));
-                        // Ordinary vectors in unpacked memories already use the
-                        // existing fast element path. Only packed geometry needs
-                        // the declaration walk below the unpacked boundary.
-                        self.module
-                            .packed_full_dims
-                            .get(name.as_ref())
-                            .is_some_and(|d| d.len() > 1)
-                            || self.module.packed_struct_fields.contains_key(name.as_ref())
-                    }
-                    _ => false,
+        let mut cur = expr;
+        let mut has_member = false;
+        let mut select_count = 0usize;
+        let h = loop {
+            match &cur.kind {
+                ExprKind::Paren(inner) => cur = inner,
+                ExprKind::Index { expr: base, .. }
+                | ExprKind::RangeSelect { expr: base, .. } => {
+                    select_count += 1;
+                    cur = base;
                 }
+                ExprKind::MemberAccess { expr: base, .. } => {
+                    has_member = true;
+                    cur = base;
+                }
+                ExprKind::Ident(h) => break h,
+                _ => return false,
             }
-            ExprKind::MemberAccess { expr: base, .. } => {
-                matches!(base.kind, ExprKind::Index { .. })
-            }
-            _ => false,
+        };
+        if select_count == 0 || h.path.is_empty() {
+            return false;
         }
+        let head = h.path[0].name.name.as_str();
+        if matches!(head, "this" | "super") {
+            return false;
+        }
+        if !self.no_class_objects()
+            && h.path.len() == 1
+            && (self.this_prop_hides(head) || self.bare_name_is_class_channel(head))
+        {
+            return false;
+        }
+        if has_member {
+            return true;
+        }
+        if select_count == 1 && h.path.len() < 2 {
+            return false;
+        }
+        let name = self
+            .frame_bound_bare_name(h)
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| self.resolve_hier_name(h));
+        self.module
+            .packed_full_dims
+            .get(name.as_ref())
+            .is_some_and(|d| d.len() > 1)
+            || self.module.packed_struct_fields.contains_key(name.as_ref())
+            || (h.path.len() >= 2 && self.packed_leaf_of_hier(name.as_ref()).is_some())
     }
 
     pub(super) fn needs_static_packed_access(&self, expr: &Expression) -> bool {
-        let mut base = match &expr.kind {
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => expr.as_ref(),
+        let (mut base, mut had_select) = match &expr.kind {
+            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                (expr.as_ref(), true)
+            }
             // §8.9: a member (not a whole-property) target of a static packed
             // struct (`Cls::sp.m = v`, `sp.m = v` in a method).
-            ExprKind::MemberAccess { .. } => expr,
-            ExprKind::Ident(h) if h.path.len() >= 3 => expr,
+            ExprKind::MemberAccess { .. } => (expr, false),
+            ExprKind::Ident(h) if h.path.len() >= 3 => (expr, false),
             _ => return false,
         };
         // Values are seeded lazily: an empty value map must not discard the
@@ -1616,33 +2373,35 @@ impl Simulator {
                 .is_some_and(|&b| names.static_first[b as usize])
                 && names.statics.contains(name)
         };
+        let mut in_member = false;
         loop {
             match &base.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::Paren(expr) => base = expr,
+                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                    had_select = true;
+                    base = expr;
+                }
+                ExprKind::Paren(expr) => base = expr,
+                ExprKind::MemberAccess { expr, member } => {
+                    if (had_select || in_member) && candidate(&member.name) {
+                        return true;
+                    }
+                    in_member = true;
+                    base = expr;
+                }
                 _ => break,
             }
         }
-        // A member chain (`sp.a.b`, `Cls::sp.a`): the static is its root.
-        let mut in_member = false;
-        while let ExprKind::MemberAccess { expr, member } = &base.kind {
-            if candidate(&member.name) {
-                return true;
-            }
-            in_member = true;
-            base = expr;
-        }
         match &base.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => {
-                (self.class_context_stack.last().is_some_and(Option::is_some)
-                    || self.this_stack.last().copied().flatten().is_some())
+                (had_select || in_member)
+                    && (self.class_context_stack.last().is_some_and(Option::is_some)
+                        || self.this_stack.last().copied().flatten().is_some())
                     && candidate(&h.path[0].name.name)
             }
-            ExprKind::Ident(h) if h.path.len() == 2 => candidate(&h.path[1].name.name),
-            ExprKind::Ident(h) if h.path.len() >= 3 || in_member => {
-                h.path.len() >= 2 && candidate(&h.path[1].name.name)
+            ExprKind::Ident(h) if h.path.len() == 2 => {
+                (had_select || in_member) && candidate(&h.path[1].name.name)
             }
+            ExprKind::Ident(h) if h.path.len() >= 3 => candidate(&h.path[1].name.name),
             _ => false,
         }
     }
@@ -1662,21 +2421,53 @@ impl Simulator {
         self.get_local_or_signal(name)
     }
 
+    fn invalid_packed_access_val(&self, access: &DeclaredPackedAccess) -> Value {
+        let mut out = if super::elaborate::is_type_two_state_resolved(
+            &access.element_type,
+            &self.module.typedef_types,
+        ) {
+            Value::zero(access.width)
+        } else {
+            Value::new(access.width)
+        };
+        out.is_signed = access.is_signed;
+        out
+    }
+
     pub(super) fn read_declared_packed_access(&mut self, expr: &Expression) -> Option<Value> {
-        let access = self.declared_packed_access(expr)?;
+        let Some(access) = self.declared_packed_access(expr) else {
+            return self.read_partial_packed_range(expr);
+        };
         if access.unpacked != 0 || access.width == 0 {
             return None;
+        }
+        if access.invalid {
+            return Some(self.invalid_packed_access_val(&access));
         }
         let value = if let Some((class, spec, member)) = &access.static_target {
             self.static_read_in(class, spec.clone(), member)?
         } else {
-            self.packed_local_value(&access.storage)?
+            match self.packed_local_value(&access.storage) {
+                Some(v) => v,
+                None if access.from_unpacked => {
+                    return Some(self.invalid_packed_access_val(&access));
+                }
+                None => return None,
+            }
         };
         let end = access.offset.checked_add(access.width)?;
         if end > value.width {
             return None;
         }
         let mut selected = value.range_select((end - 1) as usize, access.offset as usize);
+        if selected.has_xz()
+            && super::elaborate::is_type_two_state_resolved(
+                &access.element_type,
+                &self.module.typedef_types,
+            )
+        {
+            selected = selected.to_two_state();
+        }
         selected.is_signed = access.is_signed;
         Some(selected)
     }
@@ -1686,19 +2477,26 @@ impl Simulator {
         expr: &Expression,
         value: &Value,
     ) -> Option<bool> {
-        let access = self.declared_packed_access(expr)?;
-        if access.unpacked != 0 || access.width == 0 {
-            return None;
-        }
-        let mut stored = if let Some((class, spec, member)) = &access.static_target {
-            self.static_read_in(class, spec.clone(), member)?
-        } else {
-            self.packed_local_value(&access.storage)?
+        // Each piece is (bit in the stored vector, bit in the fitted value,
+        // width); a select inside its dimension is one piece.
+        let (access, fit_w, partial) = match self.declared_packed_access(expr) {
+            Some(access) => {
+                let w = access.width;
+                (access, w, None)
+            }
+            None => {
+                let (access, w, pieces) = self.partial_packed_range_pieces(expr)?;
+                (access, w, Some(pieces))
+            }
         };
-        if access.offset.checked_add(access.width)? > stored.width {
+        if access.unpacked != 0 || fit_w == 0 {
             return None;
         }
-        let before = stored.clone();
+        if access.invalid {
+            return Some(false);
+        }
+        let single = [(access.offset, 0, access.width)];
+        let pieces: &[(u32, u32, u32)] = partial.as_deref().unwrap_or(&single);
         if access.static_target.is_none() && self.forced_names.contains(&access.storage) {
             return Some(false);
         }
@@ -1707,26 +2505,246 @@ impl Simulator {
                 &access.element_type,
                 &self.module.typedef_types,
             ) {
-            value.to_two_state().resize_for_assign(access.width)
+            value.to_two_state().resize_for_assign(fit_w)
         } else {
-            value.resize_for_assign(access.width)
+            value.resize_for_assign(fit_w)
         };
-        for bit in 0..access.width {
-            stored.set_bit((access.offset + bit) as usize, fitted.get_bit(bit as usize));
-        }
-        let changed = stored != before;
-        if let Some((class, spec, member)) = access.static_target {
-            self.static_write_in(&class, spec, &member, stored);
-        } else {
-            if let Some(key) = self.packed_local_static_key(&access.storage) {
-                self.static_local_vars.insert(key, stored.clone());
+        if access.static_target.is_none() && pieces.len() == 1 {
+            let (dst, src, w) = pieces[0];
+            if let Some(store) = self.whole_var_store(&access.storage) {
+                match store {
+                    VarStore::Table(id) if src == 0 && w == fit_w => {
+                        if let Some(changed) = self.splice_signal_bits(id, dst as usize, &fitted) {
+                            if changed {
+                                self.touch_elem_base(&access.storage);
+                            }
+                            return Some(changed);
+                        }
+                    }
+                    VarStore::Frame
+                        if self.packed_local_static_key(&access.storage).is_none() =>
+                    {
+                        if let Some(cur) = self
+                            .local_stack
+                            .last_mut()
+                            .and_then(|f| f.get_mut(&access.storage))
+                        {
+                            if dst.checked_add(w)? > cur.width {
+                                return None;
+                            }
+                            return Some(cur.copy_bits_from(
+                                dst as usize,
+                                &fitted,
+                                src as usize,
+                                w as usize,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
-            self.set_local_or_signal(&access.storage, stored);
+        }
+        let mut stored = if let Some((class, spec, member)) = &access.static_target {
+            self.static_read_in(class, spec.clone(), member)?
+        } else {
+            match self.packed_local_value(&access.storage) {
+                Some(v) => v,
+                None if access.from_unpacked => return Some(false),
+                None => return None,
+            }
+        };
+        for &(dst, _, w) in pieces {
+            if dst.checked_add(w)? > stored.width {
+                return None;
+            }
+        }
+        let mut changed = false;
+        for &(dst, src, w) in pieces {
+            changed |= stored.copy_bits_from(dst as usize, &fitted, src as usize, w as usize);
+        }
+        if changed {
+            if let Some((class, spec, member)) = access.static_target {
+                self.static_write_in(&class, spec, &member, stored);
+            } else {
+                if let Some(key) = self.packed_local_static_key(&access.storage) {
+                    self.static_local_vars.insert(key, stored.clone());
+                }
+                self.set_local_or_signal(&access.storage, stored);
+            }
         }
         Some(changed)
     }
 
+    /// §11.5.1: a part-select after an index or member that runs partly (or
+    /// wholly) past its dimension reads x for its elements outside it; the
+    /// generic read placed it as bits (`a[0][k +: 2]` with `k = 5` read 0).
+    fn read_partial_packed_range(&mut self, expr: &Expression) -> Option<Value> {
+        let (access, fit_w, pieces) = self.partial_packed_range_pieces(expr)?;
+        if fit_w == 0 {
+            return None;
+        }
+        if access.invalid {
+            let mut out = if super::elaborate::is_type_two_state_resolved(
+                &access.element_type,
+                &self.module.typedef_types,
+            ) {
+                Value::zero(fit_w)
+            } else {
+                Value::new(fit_w)
+            };
+            out.is_signed = false;
+            return Some(out);
+        }
+        let stored = if let Some((class, spec, member)) = &access.static_target {
+            self.static_read_in(class, spec.clone(), member)?
+        } else {
+            match self.packed_local_value(&access.storage) {
+                Some(v) => v,
+                None if access.from_unpacked => {
+                    return Some(if super::elaborate::is_type_two_state_resolved(
+                        &access.element_type,
+                        &self.module.typedef_types,
+                    ) {
+                        Value::zero(fit_w)
+                    } else {
+                        Value::new(fit_w)
+                    });
+                }
+                None => return None,
+            }
+        };
+        let mut out = Value::new(fit_w);
+        for (src, dst, w) in pieces {
+            if src.checked_add(w)? > stored.width {
+                return None;
+            }
+            out.copy_bits_from(dst as usize, &stored, src as usize, w as usize);
+        }
+        // A two-state element reads its missing bits as 0 (§7.4.6).
+        if super::elaborate::is_type_two_state_resolved(
+            &access.element_type,
+            &self.module.typedef_types,
+        ) {
+            out = out.to_two_state();
+        }
+        Some(out)
+    }
+
+    /// §11.5.1: a part-select after an index or member that runs partly (or
+    /// wholly) past its dimension writes only its elements inside it. The
+    /// declaration walk declines such a select, and the generic store then
+    /// placed it wrongly: `a[0][k +: 2] = 16'hbbaa` on
+    /// `logic [3:0][5:0][7:0] a` with `k = 5` wrote nothing, and
+    /// `a[1][k -: 2]` with `k = 0` wrote one bit. Returns the access of the
+    /// select's base, the width of the value the select stands for, and the
+    /// pieces of it that land inside the dimension.
+    #[allow(clippy::type_complexity)]
+    fn partial_packed_range_pieces(
+        &mut self,
+        expr: &Expression,
+    ) -> Option<(DeclaredPackedAccess, u32, Vec<(u32, u32, u32)>)> {
+        let ExprKind::RangeSelect {
+            expr: base,
+            left,
+            right,
+            kind,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if !matches!(
+            base.kind,
+            ExprKind::Index { .. } | ExprKind::MemberAccess { .. }
+        ) || !Self::cond_expr_is_effect_free(left, false)
+            || !Self::cond_expr_is_effect_free(right, false)
+        {
+            return None;
+        }
+        let access = self.declared_packed_access(base)?;
+        if access.unpacked != 0 || access.width == 0 {
+            return None;
+        }
+        let (dl, dr) = access
+            .dimensions
+            .first()
+            .copied()
+            .unwrap_or((access.width as i64 - 1, 0));
+        let a = self.eval_expr(left).to_index()?;
+        let b = self.eval_expr(right).to_index()?;
+        let (l, r) = match kind {
+            RangeKind::Constant => (a, b),
+            RangeKind::IndexedUp if b > 0 => {
+                if dl >= dr {
+                    (a.checked_add(b - 1)?, a)
+                } else {
+                    (a, a.checked_add(b - 1)?)
+                }
+            }
+            RangeKind::IndexedDown if b > 0 => {
+                if dl >= dr {
+                    (a, a.checked_sub(b - 1)?)
+                } else {
+                    (a.checked_sub(b - 1)?, a)
+                }
+            }
+            _ => return None,
+        };
+        if l != r && (l > r) != (dl > dr) {
+            return None;
+        }
+        let count = u32::try_from(dl.abs_diff(dr) + 1).ok()?;
+        if access.width % count != 0 {
+            return None;
+        }
+        let stride = access.width / count;
+        let n = u32::try_from(l.abs_diff(r) + 1).ok()?;
+        let fit_w = n.checked_mul(stride)?;
+        if access.invalid {
+            return Some((access, fit_w, Vec::new()));
+        }
+        // Element `k` of the value (from its least significant end) has
+        // label `r + k*step`.
+        let step: i64 = if l >= r { 1 } else { -1 };
+        let (lo, hi) = (dl.min(dr), dl.max(dr));
+        let mut pieces = Vec::new();
+        for k in 0..n {
+            let label = r + i64::from(k) * step;
+            if label < lo || label > hi {
+                continue;
+            }
+            let slot = if dl >= dr { label - dr } else { dr - label };
+            let dst = access
+                .offset
+                .checked_add(u32::try_from(slot).ok()?.checked_mul(stride)?)?;
+            pieces.push((dst, k * stride, stride));
+        }
+        Some((access, fit_w, pieces))
+    }
+
     pub(super) fn select_base_elem_dim(&self, base: &Expression) -> Option<(i64, i64)> {
+        let (dims, level) = self.select_base_elem_level(base)?;
+        dims.get(level).copied()
+    }
+
+    /// §7.4.3, §11.5.1: width in bits of one element of the dimension a
+    /// part-select on the index chain `base` addresses, when it is not the
+    /// last one — `a[0][5:0]` on `logic [3:0][5:0][7:0] a` counts six 8-bit
+    /// elements. None for a select of bits.
+    pub(super) fn select_base_elem_stride(&self, base: &Expression) -> Option<u32> {
+        let (dims, level) = self.select_base_elem_level(base)?;
+        if level + 1 >= dims.len() {
+            return None;
+        }
+        let stride: u64 = dims[level + 1..]
+            .iter()
+            .map(|&(l, r)| (l - r).unsigned_abs() + 1)
+            .product();
+        u32::try_from(stride).ok().filter(|&w| w > 1)
+    }
+
+    /// The packed dimensions of the element an index chain `base` lands in,
+    /// and which of them a select on `base` addresses.
+    fn select_base_elem_level(&self, base: &Expression) -> Option<(&[(i64, i64)], usize)> {
         let mut cur = base;
         let mut layers = 0usize;
         while let ExprKind::Index { expr: inner, .. } = &cur.kind {
@@ -1775,7 +2793,7 @@ impl Simulator {
             // An unpacked SLICE (a row of a 2-D array), not a packed element.
             return None;
         }
-        dims.get(layers - udepth).copied()
+        Some((dims.as_slice(), layers - udepth))
     }
 
     /// `[N-1:0]` maps idx→(idx-lo)·w, an ASCENDING `[0:N-1]` mirrors the slot
@@ -1889,6 +2907,37 @@ impl Simulator {
     /// re-stamp the declared signedness (`struct packed { int s; ... } x;`
     /// printed `x.s` as 4294967276 instead of -20). Resolves through the
     /// root's declared struct type; nested paths use the leaf member name.
+    /// §7.3: `field` is a `real` or `realtime` member of the unpacked
+    /// untagged union variable `root`. The union is one piece of storage, so
+    /// the member holds the real's IEEE 754 bits: a write stores them
+    /// (`$realtobits`) and a read takes them back (`$bitstoreal`).
+    pub(super) fn union_real_member(&self, root: &str, field: &str) -> bool {
+        let Some(dt) = self.module.var_decl_types.get(root) else {
+            return false;
+        };
+        let crate::ast::types::DataType::Struct(su) =
+            super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types)
+        else {
+            return false;
+        };
+        if su.packed || su.tagged || !matches!(su.kind, crate::ast::types::StructUnionKind::Union) {
+            return false;
+        }
+        su.members.iter().any(|m| {
+            m.declarators.iter().any(|d| d.name.name == field)
+                && matches!(
+                    super::elaborate::resolve_typedef_chain(&m.data_type, &self.module.typedef_types),
+                    crate::ast::types::DataType::Real { kind, .. }
+                        if !matches!(kind, crate::ast::types::RealType::ShortReal)
+                )
+        })
+    }
+
+    /// The value read from a `union_real_member`: its bits as a real.
+    pub(super) fn union_real_read(v: Value) -> Value {
+        Value::from_f64(f64::from_bits(v.to_u64().unwrap_or(0)))
+    }
+
     pub(super) fn struct_member_signed(&self, root: &str, field: &str) -> bool {
         let Some(dt) = self.module.var_decl_types.get(root) else {
             return false;
@@ -1897,6 +2946,34 @@ impl Simulator {
         let crate::ast::types::DataType::Struct(su) = resolved else {
             return false;
         };
+        // §7.2.1: a nested member keeps its own declared type's sign. Walk the
+        // path through each member's type, typedefs included (`ti.m.a.v` with
+        // `mid_t m; leaf_t a;`), before the leaf-name search below, which only
+        // looks inside members declared as inline structs.
+        let mut cur = dt;
+        let mut walked = true;
+        for seg in field.split('.') {
+            let crate::ast::types::DataType::Struct(s) =
+                super::elaborate::resolve_typedef_chain(cur, &self.module.typedef_types)
+            else {
+                walked = false;
+                break;
+            };
+            match s
+                .members
+                .iter()
+                .find(|m| m.declarators.iter().any(|d| d.name.name == seg))
+            {
+                Some(m) => cur = &m.data_type,
+                None => {
+                    walked = false;
+                    break;
+                }
+            }
+        }
+        if walked {
+            return super::elaborate::is_type_signed_resolved(cur, &self.module.typedef_types);
+        }
         let leaf = field.rsplit('.').next().unwrap_or(field);
         fn find_signed(
             su: &crate::ast::types::StructUnionType,
@@ -1925,6 +3002,98 @@ impl Simulator {
 
     /// Leaf identifier name of an expression, if it is a plain (possibly
     /// scoped/dotted) identifier.
+    /// §8.23, §8.25.1: the width of a typedef named through a class
+    /// specialization or a typedef of one, nested classes included —
+    /// `C#(6)::td`, `C#(.W(6))::Inner::td`, `alias_t::td`,
+    /// `alias_t::Inner::td`. None for any other member chain.
+    pub(super) fn spec_scoped_type_width(&mut self, e: &Expression) -> Option<u32> {
+        let mut links: Vec<&str> = Vec::new();
+        let mut root = e;
+        while let ExprKind::MemberAccess { expr, member } = &root.kind {
+            links.push(member.name.as_str());
+            root = expr;
+        }
+        links.reverse();
+        // `alias_t::td` also parses as one scoped identifier.
+        if let ExprKind::Ident(h) = &root.kind
+            && links.is_empty()
+            && h.path.len() >= 2
+            && h.root.is_none()
+            && h.path.iter().all(|s| s.selects.is_empty())
+            && self
+                .module
+                .typedef_types
+                .contains_key(h.path[0].name.name.as_str())
+            && !self
+                .signal_name_to_id
+                .contains_key(h.path[0].name.name.as_str())
+        {
+            let n = h.path.len();
+            let tn = crate::ast::types::TypeName {
+                scopes: h.path[..n - 1]
+                    .iter()
+                    .map(|s| crate::ast::types::TypeScope {
+                        name: s.name.clone(),
+                        type_args: Vec::new(),
+                    })
+                    .collect(),
+                name: h.path[n - 1].name.clone(),
+                span: crate::ast::Span::dummy(),
+                bound: Default::default(),
+            };
+            return super::elaborate::specialized_class_scope_width(&tn, &self.module);
+        }
+        let leaf = links.pop()?;
+        match &root.kind {
+            ExprKind::Specialization { .. } => {
+                let (base, sig) = self
+                    .resolve_call_spec_params(Self::extract_call_spec(root), &self.current_spec)?;
+                if !self.module.classes.contains_key(&base) {
+                    return None;
+                }
+                let saved = self.current_spec.replace((base.clone(), sig));
+                let bound = self.class_spec_value_params().unwrap_or_default();
+                self.current_spec = saved;
+                super::elaborate::class_scope_typedef_width(
+                    &base,
+                    &bound,
+                    &links,
+                    leaf,
+                    &self.module,
+                )
+            }
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && self
+                        .module
+                        .typedef_types
+                        .contains_key(h.path[0].name.name.as_str()) =>
+            {
+                let ident = |n: &str| crate::ast::Identifier {
+                    name: n.to_string(),
+                    span: crate::ast::Span::dummy(),
+                };
+                let mut scopes = vec![crate::ast::types::TypeScope {
+                    name: h.path[0].name.clone(),
+                    type_args: Vec::new(),
+                }];
+                scopes.extend(links.iter().map(|l| crate::ast::types::TypeScope {
+                    name: ident(l),
+                    type_args: Vec::new(),
+                }));
+                let tn = crate::ast::types::TypeName {
+                    scopes,
+                    name: ident(leaf),
+                    span: crate::ast::Span::dummy(),
+                    bound: Default::default(),
+                };
+                super::elaborate::specialized_class_scope_width(&tn, &self.module)
+            }
+            _ => None,
+        }
+    }
+
     /// `std::randomize(targets) with {items}` through the joint solver
     /// (`rand_csp_solve_scope`): plain integral scalars and 1-D arrays (at
     /// their current size) are its variables. NotApplicable when a target
@@ -2017,7 +3186,10 @@ impl Simulator {
                             if dyn_rows {
                                 for i in old.min(n)..n {
                                     let row = format!("{key}[{i}]");
-                                    self.module.dynamic_arrays.insert(row.clone());
+                                    class_metadata!(
+                                        self.module.dynamic_arrays,
+                                        insert(row.clone())
+                                    );
                                     self.set_queue_size(&row, 0);
                                 }
                             }
@@ -2947,19 +4119,12 @@ impl Simulator {
                 Value::zero(n.max(1))
             }
             "$clog2" => {
-                let v = args
+                let log = args
                     .first()
-                    .map(|a| self.eval_expr(a).to_u64().unwrap_or(0))
-                    .unwrap_or(0);
-                // §20.8.1: $clog2(0) and $clog2(1) are both 0.
-                Value::from_u64(
-                    if v <= 1 {
-                        0
-                    } else {
-                        64 - (v - 1).leading_zeros()
-                    } as u64,
-                    32,
-                )
+                    .map_or(0, |a| self.eval_expr(a).clog2_unsigned());
+                let mut result = Value::from_u64(u64::from(log), 32);
+                result.is_signed = true;
+                result
             }
             "$bits" => {
                 if let Some(arg) = args.first() {
@@ -2998,13 +4163,13 @@ impl Simulator {
                         // resolve a bare TYPE-PARAMETER name through its
                         // declared default AST (`parameter type T = logic
                         // [W-1:0]`), which likewise sizes from W.
-                        let spec = self.params_with_class_spec();
-                        let params = spec.as_ref().unwrap_or(&self.module.parameters);
                         let resolved_dt = self.class_type_param_default(dt);
                         let target = resolved_dt.as_ref().unwrap_or(dt);
-                        let w = super::elaborate::resolve_type_width(
+                        let spec = self.class_type_env(target);
+                        let params = self.spec_param_env(&spec);
+                        let w = super::elaborate::resolve_type_width_env(
                             target,
-                            Some(params),
+                            Some(&params),
                             Some(&self.module.typedefs),
                         )
                         .max(1);
@@ -3016,6 +4181,13 @@ impl Simulator {
                     // FULL qualified key (no suffix fallback: `$bits(s.m)` on
                     // a real struct member must keep falling through to the
                     // member paths below).
+                    if matches!(
+                        &arg.kind,
+                        ExprKind::MemberAccess { .. } | ExprKind::Ident(_)
+                    ) && let Some(w) = self.spec_scoped_type_width(arg)
+                    {
+                        return Value::from_u64(w as u64, 32);
+                    }
                     if matches!(&arg.kind, ExprKind::MemberAccess { .. }) {
                         if let Some(key) = Self::expr_scoped_chain_key(arg) {
                             if let Some(&w) = self.module.typedefs.get(&key) {
@@ -3035,7 +4207,7 @@ impl Simulator {
                         // specialization's value parameters.
                         if let Some(leaf) = hier.path.last().map(|s| s.name.name.clone()) {
                             let as_ty = crate::ast::types::DataType::TypeReference {
-                                name: crate::ast::types::TypeName {
+                                name: Box::new(crate::ast::types::TypeName {
                                     scopes: Vec::new(),
                                     name: crate::ast::Identifier {
                                         name: leaf,
@@ -3043,17 +4215,17 @@ impl Simulator {
                                     },
                                     span: arg.span,
                                     bound: Default::default(),
-                                },
+                                }),
                                 dimensions: Vec::new(),
                                 type_args: Vec::new(),
                                 span: arg.span,
                             };
                             if let Some(dflt) = self.class_type_param_default(&as_ty) {
-                                let spec = self.params_with_class_spec();
-                                let params = spec.as_ref().unwrap_or(&self.module.parameters);
-                                let w = super::elaborate::resolve_type_width(
+                                let spec = self.class_spec_value_params();
+                                let params = self.spec_param_env(&spec);
+                                let w = super::elaborate::resolve_type_width_env(
                                     &dflt,
-                                    Some(params),
+                                    Some(&params),
                                     Some(&self.module.typedefs),
                                 )
                                 .max(1);
@@ -3152,8 +4324,10 @@ impl Simulator {
                             && !self.module.typedef_unpacked_dims.contains_key(&*name)
                             && let Some(dt) = self.module.typedef_types.get(&*name).cloned()
                         {
-                            let params = self.instance_param_scope(this_h);
-                            let w = super::elaborate::resolve_type_width(
+                            let values: HashMap<String, Value> =
+                                self.instance_value_params(this_h).into_iter().collect();
+                            let params = self.instance_param_env(&values);
+                            let w = super::elaborate::resolve_type_width_env(
                                 &dt,
                                 Some(&params),
                                 Some(&self.module.typedefs),
@@ -3489,7 +4663,12 @@ impl Simulator {
             // §28.12 `$__sres(width, pair, ctl, value, ...)`: a net whose
             // drivers carry strengths, resolved by strength (see
             // `strength_bit`).
-            "$__sres" => {
+            "$__sres" | "$__sres_and" | "$__sres_or" => {
+                let wired_and = match name.as_str() {
+                    "$__sres_and" => Some(true),
+                    "$__sres_or" => Some(false),
+                    _ => None,
+                };
                 let w = args
                     .first()
                     .and_then(|a| self.eval_expr(a).to_u64())
@@ -3505,7 +4684,8 @@ impl Simulator {
                     self.eval_strength_drivers(w, drv.into_iter().map(|(c, k, v)| (c, Some(k), v)));
                 let mut out = Value::zero(w);
                 for i in 0..w as usize {
-                    out.set_bit(i, Self::strength_value_bit(Self::strength_bit(&ds, i)));
+                    let strength = Self::resolve_strength_bit(&ds, i, wired_and);
+                    out.set_bit(i, Self::strength_value_bit(strength));
                 }
                 out
             }
@@ -3581,6 +4761,7 @@ impl Simulator {
                     .first()
                     .map(|a| self.eval_expr(a))
                     .unwrap_or(Value::zero(32));
+                v.is_fill = false;
                 v.is_signed = true;
                 v
             }
@@ -3589,36 +4770,36 @@ impl Simulator {
                     .first()
                     .map(|a| self.eval_expr(a))
                     .unwrap_or(Value::zero(32));
+                v.is_fill = false;
                 v.is_signed = false;
                 v
             }
-            "$time" => Value::from_u64(self.time_in_current_unit().round() as u64, 64),
+            "$time" => Value::from_u64(self.rounded_time_in_current_unit(), 64),
             // §3.14.2.3: $time/$realtime from a body whose DECLARING
             // scope has its own timescale (CU/class/package subroutine
             // bodies are rewritten to this at elaboration; the literal
-            // argument is the scope's unit exponent).
-            "$__xz_time_at" | "$__xz_realtime_at" => {
+            // argument is the scope's unit exponent). §20.3.2: `$stime`
+            // keeps the low 32 bits there too.
+            "$__xz_time_at" | "$__xz_stime_at" | "$__xz_realtime_at" => {
                 let ue = args
                     .first()
                     .map(|a| self.eval_expr(a).to_f64() as i32)
                     .unwrap_or(self.module.timeunit_exp);
+                match name.as_str() {
+                    "$__xz_time_at" => return Value::from_u64(self.rounded_time_in_unit(ue), 64),
+                    "$__xz_stime_at" => return Value::from_u64(self.rounded_time_in_unit(ue), 32),
+                    _ => {}
+                }
                 let diff = ue - Self::secs_to_exp(self.tick_s);
                 let t = if diff >= 0 {
                     self.time as f64 / 10f64.powi(diff)
                 } else {
                     self.time as f64 * 10f64.powi(-diff)
                 };
-                if name == "$__xz_realtime_at" {
-                    Value::from_f64(t)
-                } else {
-                    Value::from_u64(t.round() as u64, 64)
-                }
+                Value::from_f64(t)
             }
             "$realtime" => Value::from_f64(self.time_in_current_unit()),
-            "$stime" => Value::from_u64(
-                (self.time_in_current_unit().round() as u64) & 0xFFFF_FFFF,
-                32,
-            ),
+            "$stime" => Value::from_u64(self.rounded_time_in_current_unit(), 32),
             "$inferred_clock" | "$inferred_disable" if sv_parser::is_sv2023() => {
                 Value::from_u64(0, 1)
             }
@@ -3967,14 +5148,18 @@ impl Simulator {
                 Value::from_f64(f64::from_bits(v.to_u64().unwrap_or(0)))
             }
             "$itor" => {
-                // §20.4: convert a (signed) integer to real. `to_u64` read a
-                // negative arg as a huge unsigned value ($itor(-5) -> 4.29e9);
-                // `to_i64` honors the operand's signedness so -5 -> -5.0.
                 let v = args
                     .first()
                     .map(|a| self.eval_expr(a))
                     .unwrap_or(Value::zero(32));
-                Value::from_f64(v.to_i64().unwrap_or(0) as f64)
+                v.itor()
+            }
+            // §11.4.13: a bound of a tolerance range `[A +/- B]`/`[A +%- B]`.
+            n if n == xezim_core::ast::expr::TOLERANCE_BOUND_FN && args.len() == 3 => {
+                let a = self.eval_expr(&args[0]);
+                let b = self.eval_expr(&args[1]);
+                let mode = self.eval_expr(&args[2]).to_u64().unwrap_or(0);
+                Value::tolerance_bound(&a, &b, mode & 2 != 0, mode & 1 != 0)
             }
             "$rtoi" => {
                 // §20.5: returns `integer` (a SIGNED 32-bit type), so %d
@@ -4170,8 +5355,11 @@ impl Simulator {
                 ) {
                     return Self::sv_string_cast(&v);
                 }
-                if super::elaborate::is_type_real(&dt) {
-                    return Value::from_f64(v.to_f64());
+                if self.dt_is_real(&dt) {
+                    let f = v.to_f64();
+                    return Value::from_f64(if matches!(self.resolve_dt(&dt), crate::ast::types::DataType::Real {
+                        kind: crate::ast::types::RealType::ShortReal, ..
+                    }) { f as f32 as f64 } else { f });
                 }
                 // §6.24.1: a type cast to an UNPACKED ARRAY / QUEUE target
                 // (e.g. `bit_q_t'(stream)`) yields an unpacked collection.
@@ -4222,6 +5410,20 @@ impl Simulator {
                 }
                 let inner_is_call =
                     matches!(args.get(1).map(|a| &a.kind), Some(ExprKind::Call { .. }));
+                // §6.24.1: a field of a struct parameter (`pt.DEPTH'(x)`) is
+                // a SIZE cast, its value the operand's context width. Looked
+                // up by its leaf (`DEPTH`) below it named nothing, and the
+                // operand passed through at its self-determined width:
+                // `pt.BHT_ARRAY_DEPTH'(en << addr)` in the VeeR branch
+                // predictor shifted a 1-bit value and read 0.
+                if let Some(w) = args.first().and_then(|a| self.member_cast_size(a)) {
+                    let v = match args.get(1) {
+                        Some(a) if !inner_is_call => self.eval_expr_ctx(a, w),
+                        Some(a) => self.eval_expr(a),
+                        None => Value::zero(w),
+                    };
+                    return v.resize(w);
+                }
                 // §6.24.1: an integral target (typedef, enum, or a constant
                 // size) is the operand's context width — see the type-cast
                 // arm above.
@@ -4299,7 +5501,7 @@ impl Simulator {
                 if let Some(nm) = target {
                     // (a) Full typedef (carries signedness / real-ness).
                     if let Some(dt) = self.module.typedef_types.get(&nm).cloned() {
-                        if super::elaborate::is_type_real(&dt) {
+                        if self.dt_is_real(&dt) {
                             return Value::from_f64(inner_v.to_f64());
                         }
                         // §6.24.1 cast to an UNPACKED ARRAY / QUEUE typedef
@@ -4613,6 +5815,22 @@ impl Simulator {
                     }
                 }
                 if let Some(arg) = args.first() {
+                    // §8.25 and §20.7: use the materialized declaration
+                    // rather than the generic class's bounds for a scoped static array.
+                    if dim == 1
+                        && matches!(&arg.kind, ExprKind::MemberAccess { expr, .. }
+                            if matches!(expr.kind, ExprKind::Specialization { .. }))
+                        && let Some(store) = self.array_operand_name(arg)
+                        && let Some(bounds) = self.module.unpacked_decl_dims.get(&store)
+                        && let Some(&(left, right)) = bounds.first()
+                    {
+                        let dims = super::elaborate::TypeQueryDims {
+                            dims: vec![(left, right)],
+                            unpacked: 1,
+                            whole: None,
+                        };
+                        return Self::type_query_value(&sn, &dims, dim);
+                    }
                     if let Some(rv) = self.member_array_query(&sn, arg, dim) {
                         return rv;
                     }
@@ -4829,7 +6047,7 @@ impl Simulator {
                 // $set_randstate.
                 Value::from_string(&self.rng.to_state_string())
             }
-            "$typename" => {
+            "$typename" | "$__xz_scoped_typename" => {
                 // §20.6.1: a typed pattern has the type that prefixes it.
                 if let Some(ExprKind::TypedPattern { ty, .. }) = args.first().map(|a| &a.kind) {
                     return Value::from_string(&self.typename_of_dt(ty));
@@ -4866,6 +6084,11 @@ impl Simulator {
                                 return Value::from_string(kw);
                             }
                         }
+                    }
+                    // §6.20.2: a typed parameter can be real, shortreal or
+                    // integral independently of its initializer's type.
+                    if let Some(t) = self.typename_parameter_text(arg, name == "$__xz_scoped_typename") {
+                        return Value::from_string(&t);
                     }
                     // §20.6.1: an expression of type real — a real or time
                     // literal (§5.8: `1ns` is realtime), real arithmetic, a
@@ -4913,6 +6136,10 @@ impl Simulator {
                         let bn = self.expr_type_leaf_name(base);
                         let parts = self.typename_args_text_parts(type_args_text);
                         return Value::from_string(&self.class_typename_with_args(&bn, parts));
+                    }
+                    // A class property declared with a specialization.
+                    if let Some(t) = self.prop_decl_class_typename(arg) {
+                        return Value::from_string(&t);
                     }
                     // A class-typed variable: "class <name> #(<args>)".
                     if let Some((base, ta)) = self.class_declared_type_of(arg) {
@@ -5154,10 +6381,15 @@ impl Simulator {
             // live values. Signals with no snapshot fall back to live.
             "$sampled" => {
                 let a = args.first().cloned();
+                // A whole unpacked array is all its cells, as for `$past`
+                // (`whole_array_cells`).
+                let cells = a.as_ref().and_then(|e| self.whole_array_cells(e));
+                let a = cells.as_ref().map(|(e, _)| e.clone()).or(a);
                 match a {
                     Some(e) => {
                         let mut ids = Vec::new();
                         self.collect_sva_signal_ids(&e, &mut ids);
+                        ids.extend(cells.iter().flat_map(|(_, c)| c.iter().copied()));
                         ids.sort_unstable();
                         ids.dedup();
                         let index_saved = self.install_preponed(&ids);

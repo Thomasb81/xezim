@@ -65,7 +65,9 @@ impl Simulator {
         if !rand_warn_enabled() {
             return;
         }
-        let mut blocks: Vec<String> = Vec::new();
+        // The active blocks arrive in table order, which differs from build
+        // to build: list them in source order.
+        let mut located: Vec<(Option<u32>, u32, String)> = Vec::new();
         for (ci, con) in constraints.iter().enumerate() {
             if con.name.name == "__back_ref__" {
                 continue;
@@ -91,10 +93,12 @@ impl Simulator {
                 })
                 .unwrap_or_default();
             let b = format!("{}{}", name, loc);
-            if !blocks.contains(&b) {
-                blocks.push(b);
+            if !located.iter().any(|(_, _, seen)| *seen == b) {
+                located.push((src, span.start, b));
             }
         }
+        located.sort_by_key(|(src, start, _)| (*src, *start));
+        let blocks: Vec<String> = located.into_iter().map(|(_, _, b)| b).collect();
         let what = if proven {
             "its constraints have no solution"
         } else {
@@ -201,7 +205,7 @@ impl Simulator {
                     .module
                     .source_texts
                     .get(i)
-                    .is_some_and(|t| span.end <= t.len()) =>
+                    .is_some_and(|t| span.end as usize <= t.len()) =>
             {
                 i
             }
@@ -212,7 +216,7 @@ impl Simulator {
                     .source_texts
                     .iter()
                     .enumerate()
-                    .filter(|(_, t)| span.end <= t.len());
+                    .filter(|(_, t)| span.end as usize <= t.len());
                 let (i, _) = fits.next()?;
                 if fits.next().is_some() {
                     return None;
@@ -220,7 +224,7 @@ impl Simulator {
                 i
             }
         };
-        let text = self.module.source_texts[i].get(span.start..span.end)?;
+        let text = self.module.source_texts[i].get(span.start as usize..span.end as usize)?;
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let loc = match self.span_file_and_line(span, Some(i as u32)) {
             Some((f, l)) => format!(

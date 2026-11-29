@@ -52,6 +52,10 @@ pub(super) struct PosixRe(Box<libc::regex_t>);
 impl PosixRe {
     /// `Err((code, text))` carries regcomp's error code and regerror's text.
     fn compile(pat: &str, flags: libc::c_int) -> Result<PosixRe, (i32, String)> {
+        // POSIX leaves an empty ERE undefined: glibc matches every string and
+        // BSD libc (macOS) rejects it with REG_EMPTY. `^` matches every string
+        // on both.
+        let pat = if pat.is_empty() { "^" } else { pat };
         let Ok(c_pat) = CString::new(pat) else {
             return Err((libc::REG_BADPAT, "pattern contains a NUL byte".to_string()));
         };
@@ -1009,7 +1013,7 @@ impl Simulator {
         if name.is_empty() {
             return HdlLookup::Missing;
         }
-        if self.module.instances.iter().any(|i| i.path == name) {
+        if self.instance_by_path(&*name).is_some() {
             return HdlLookup::Scope;
         }
         if let Some(obj) = self.uvm_hdl_whole(name) {
@@ -1259,8 +1263,7 @@ impl Simulator {
                 self.unforce_cell(id);
             }
             self.forced_names.remove(&t.key);
-            let key = t.key.clone();
-            self.active_force_exprs.retain(|entry| entry.key != key);
+            self.remove_active_force_expr(&t.key);
         }
         self.uvm_hdl_store(&t.obj, &v);
         if force {

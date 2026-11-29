@@ -64,6 +64,7 @@ pub fn rss_trace(label: &str) {
 
 pub mod benchw;
 pub mod compiler;
+pub mod dpi_sources;
 pub mod env_vars;
 pub mod hier_ref_lint;
 pub mod intra_delay;
@@ -75,10 +76,10 @@ use xezim_core::elaborate;
 
 // Re-export xezim-core surface so existing `xezim::...` paths keep working.
 pub use xezim_core::{
-    LibraryCli, ModuleTimescaleCli, ParseResult, SourceDefinition, XEZIM_BYTECODE_MAGIC,
-    adopted_lib_files, ast, diagnostics, lexer, log_eprintln, log_println, parse,
-    parse_and_elaborate_multi, parse_str, preprocess_adopted_lib, preprocessor, progress_clear,
-    progress_status, read_compiled, render_parse_diagnostics, set_compile_verbose,
+    LibraryCli, LibraryMacroCarry, ModuleTimescaleCli, ParseResult, SourceDefinition,
+    XEZIM_BYTECODE_MAGIC, adopted_lib_files, ast, diagnostics, lexer, log_eprintln, log_println,
+    parse, parse_and_elaborate_multi, parse_str, preprocess_adopted_lib, preprocessor,
+    progress_clear, progress_status, read_compiled, render_parse_diagnostics, set_compile_verbose,
     set_implicit_net_warn, set_library_cli, set_module_timescale_cli, set_strict_top, sv_parser,
     tokenize_file, write_compiled,
 };
@@ -188,27 +189,86 @@ fn design_cache_key(
     Vec<String>,
     Vec<Option<sv_parser::source_map::LineMap>>,
 ) {
+    design_cache_key_for(
+        config,
+        sources,
+        source_paths,
+        top_module_name,
+        include_dirs,
+        defines,
+        pre,
+        xezim_core::library_macro_carry(),
+    )
+}
+
+/// `design_cache_key` under the library macro mode `macro_carry`.
+#[allow(clippy::too_many_arguments)]
+fn design_cache_key_for(
+    config: &DesignCacheConfig,
+    sources: &[String],
+    source_paths: &[String],
+    top_module_name: Option<&str>,
+    include_dirs: &[String],
+    defines: &[(String, Option<String>)],
+    pre: Option<&xezim_core::PreprocessedSources>,
+    macro_carry: xezim_core::LibraryMacroCarry,
+) -> (
+    String,
+    Vec<String>,
+    Vec<Option<sv_parser::source_map::LineMap>>,
+) {
     let mut hash = CacheHash::new();
     hash.bytes(XEZIM_BYTECODE_MAGIC);
+    // §23.9, §27.4: generated continuous assignments retain the bound delay operands.
+    hash.text("generate-continuous-delay-binding-v1");
+    hash.text("constant-enum-cast-width-and-lazy-nettype-array-drivers-v1");
     // Re-elaborate designs validated before duplicate package/typedef/interface
     // diagnostics (§3.13, §6.18, §25.3, §26.2) were added.
     hash.text("qualified-package-array-storage-and-pr-validation-v3");
+    // §6.20.2, §27.5: preserve resolved parameter bounds and generated types.
+    hash.text("scoped-value-parameter-types-v2");
+    // §11.2.1/§27.5: validate folded indices in package parameter generate conditions.
+    hash.text("scoped-generate-constant-selects-v1");
+    // §6.8/§7.2.1: cached initial values include the state domain of packed members.
+    hash.text("packed-struct-member-array-defaults-v1");
+    // §6.10/§26.3: cached instance port connections retain their enum label binding.
+    hash.text("port-actual-enum-labels-v1");
+    // §26.3: cached expressions retain the scope of imported enum members.
+    hash.text("imported-enum-value-scope-v1");
+    hash.text("unpacked-concat-packed-elements-v1");
+    // §3.12.1, §20.6.2: re-elaborate library units and implicit port widths.
+    hash.text("library-unit-and-implicit-port-widths-v1");
+    // §25.3, §26.3: validate interface connections and wildcard references.
+    hash.text("interface-port-and-wildcard-validation-v1");
+    hash.bytes(&[sv_parser::strict_checks() as u8]);
+    // §5.6.1, §23.6: distinguish escaped ports from hierarchical paths.
+    hash.text("escaped-port-path-resolution-v1");
+    // Revalidate constructor arguments and refresh packed port layouts and folded $itor.
+    hash.text("constructor-arguments-packed-port-layout-itor-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
+    hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
     hash.text(top_module_name.unwrap_or(""));
     // An elaboration with unobserved-port elision on leaves nets out, so it
     // must not serve a run that may observe them.
     hash.bytes(&[xezim_core::elaborate::port_elision_requested() as u8]);
+    hash.bytes(&[xezim_core::elaborate::vpi_net_drivers() as u8]);
+    // Prepared gate entries bake in the structural delay mode.
+    hash.bytes(&[compiler::simulator::delay_mode()]);
     // A run that downgraded driver conflicts to warnings must not serve one
     // that reports them as errors.
     hash.bytes(&[xezim_core::elaborate::relax_driver_conflicts() as u8]);
     // §6.21: the accepted initializer's lifetime changes elaboration.
     hash.bytes(&[xezim_core::elaborate::relax_implicit_static() as u8]);
+    hash.bytes(&[xezim_core::elaborate::verilog_2005_initializers() as u8]);
     // An opt-in parser relaxation or keyword set accepts other source.
     for f in sv_parser::relax_flags() {
         hash.bytes(&[f.get() as u8]);
     }
     hash.bytes(&[sv_parser::lexer::scanner::default_keywords_key()]);
+    // The macros a `-v`/`-y` library file starts from select its `ifdef`
+    // branches and expand its macro uses.
+    hash.bytes(&[macro_carry as u8]);
 
     // Invalidate after a local rebuild even when the package version did not
     // change, since the executable may contain elaboration fixes.
@@ -272,6 +332,32 @@ fn design_cache_key(
     let mut dependencies = config.dependency_files.clone();
     dependencies.sort();
     dependencies.dedup();
+    if dependencies.is_empty() {
+        return (hash.finish(), preprocessed_texts, line_maps);
+    }
+    // A library file starts from the command-line defines, or with
+    // `--carry-src-macros`/`--carry-lib-macros` from the primary files'
+    // macros, which may have emitted no text there (a primary header's,
+    // function-like definitions). Under `--carry-lib-macros` it also starts
+    // from the macros of the library files read before it, in an order only
+    // elaboration knows; this text leaves those out.
+    let inherited = if macro_carry == xezim_core::LibraryMacroCarry::None {
+        let mut cli_pp = preprocessor::Preprocessor::new();
+        for (name, value) in defines {
+            cli_pp.define(
+                name.clone(),
+                preprocessor::MacroDef {
+                    name: name.clone(),
+                    params: None,
+                    body: value.clone().unwrap_or_default(),
+                },
+            );
+        }
+        std::borrow::Cow::Owned(cli_pp.snapshot_defines())
+    } else {
+        pre.map(|source| std::borrow::Cow::Borrowed(&source.macro_defines))
+            .unwrap_or_else(|| std::borrow::Cow::Owned(pp.snapshot_defines()))
+    };
     for path in dependencies {
         hash.text(&path.to_string_lossy());
         match std::fs::read(&path) {
@@ -281,15 +367,8 @@ fn design_cache_key(
                 for dir in include_dirs {
                     dep_pp.add_include_dir(std::path::PathBuf::from(dir));
                 }
-                for (name, value) in defines {
-                    dep_pp.define(
-                        name.clone(),
-                        preprocessor::MacroDef {
-                            name: name.clone(),
-                            params: None,
-                            body: value.clone().unwrap_or_default(),
-                        },
-                    );
+                for (name, definition) in inherited.iter() {
+                    dep_pp.define(name.clone(), definition.clone());
                 }
                 hash.text(&dep_pp.preprocess_file(&source, Some(&path)));
             }
@@ -420,6 +499,53 @@ mod design_cache_tests {
         let after = key(&config, "module top; endmodule", Some("top"));
         let _ = std::fs::remove_file(path);
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn design_cache_key_tracks_primary_macros_used_only_in_libraries() {
+        let dir = std::env::temp_dir().join(format!("xezim-library-header-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("settings.svh");
+        let lib = dir.join("leaf.sv");
+        std::fs::write(&lib, "module leaf; localparam N = `SIZE(1); endmodule\n").unwrap();
+        let sources = vec!["`include \"settings.svh\"\nmodule top; leaf u(); endmodule".to_string()];
+        let paths = vec![dir.join("top.sv").display().to_string()];
+        let config = DesignCacheConfig {
+            directory: dir.clone(),
+            semantic_salt: String::new(),
+            dependency_files: vec![lib],
+        };
+        // With `--carry-src-macros` the library sees the header's macro; by
+        // default it does not, and the key does not follow the header.
+        use xezim_core::LibraryMacroCarry as Carry;
+        let keys = || {
+            let pre = xezim_core::preprocess_design(&sources, &paths, &[], &[]);
+            [Carry::Source, Carry::None].map(|carry| {
+                [None, Some(&pre)].map(|prepared| {
+                    design_cache_key_for(
+                        &config,
+                        &sources,
+                        &paths,
+                        Some("top"),
+                        &[],
+                        &[],
+                        prepared,
+                        carry,
+                    )
+                    .0
+                })
+            })
+        };
+        std::fs::write(&header, "`define SIZE(x) ((x) + 4)\n").unwrap();
+        let [before, before_none] = keys();
+        std::fs::write(&header, "`define SIZE(x) ((x) + 8)\n").unwrap();
+        let [after, after_none] = keys();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(before[0], before[1]);
+        assert_eq!(after[0], after[1]);
+        assert_ne!(before[0], after[0]);
+        assert_eq!(before_none, after_none);
+        assert_ne!(before_none[0], before[0]);
     }
 
     #[test]
@@ -807,7 +933,7 @@ pub fn defer_static_syscall_inits(
     //     is not an AST item in its host, so an AST walk never sees them;
     //   * `program` instances (§24), which are not `SourceDefinition::Module`.
     for inst in &elab.instances {
-        let items = match defs.get(&inst.def_name) {
+        let items = match defs.get(inst.def_name.as_str()) {
             Some(SourceDefinition::Module(m)) => &m.items,
             Some(SourceDefinition::Interface(i)) => &i.items,
             Some(SourceDefinition::Program(p)) => &p.items,
@@ -913,7 +1039,7 @@ pub fn defer_static_syscall_inits(
                         name: format!("{}{}", compiler::simulator::M_ROOT_MARK, p.name.name),
                         span,
                     }),
-                    stmts: vec![block.stmt],
+                    stmts: vec![block.stmt].into(),
                 },
                 span,
             );
@@ -921,7 +1047,7 @@ pub fn defer_static_syscall_inits(
             block.stmt = Statement::new(
                 StatementKind::SeqBlock {
                     name: None,
-                    stmts: vec![scoped],
+                    stmts: vec![scoped].into(),
                 },
                 span,
             );
@@ -1038,6 +1164,7 @@ fn reinstall_ooc_constraint_bodies(
         let tokens = lexer::Lexer::new(&pre).tokenize();
         let mut parser = sv_parser::parse::Parser::new(tokens);
         let src_ast = parser.parse_source_text();
+        drop(parser);
         for d in &src_ast.descriptions {
             let ast::Description::OutOfClassConstraint {
                 class_name,
@@ -1060,6 +1187,9 @@ fn reinstall_ooc_constraint_bodies(
                 .map(std::sync::Arc::make_mut)
             {
                 if let Some(con) = cd.constraints.get_mut(constraint_name) {
+                    // The prototype may be shared with other copies of the
+                    // class; the body belongs to this one.
+                    let con = std::sync::Arc::make_mut(con);
                     con.items = items.clone();
                     con.has_body = true;
                 }
@@ -1078,6 +1208,13 @@ pub(crate) fn serialized_len<T: serde::Serialize>(v: &T) -> usize {
 /// `XEZIM_MEM_CENSUS`: the elaborated design as elaboration hands it over —
 /// serialized size per field (a stand-in for heap size that ranks them) and
 /// the sizes of the AST node types that make up most of it.
+///
+/// Emits only internal table names, counts, and byte sizes — no proprietary
+/// source paths, module names, or signal identifiers.
+pub fn print_elab_census(elab: &elaborate::ElaboratedModule) {
+    elab_census(elab);
+}
+
 fn elab_census(elab: &elaborate::ElaboratedModule) {
     fn ser<T: serde::Serialize>(v: &T) -> usize {
         serialized_len(v)
@@ -1091,30 +1228,48 @@ fn elab_census(elab: &elaborate::ElaboratedModule) {
         ("tasks", ser(&elab.tasks)),
         ("classes", ser(&elab.classes)),
         ("var_decl_types", ser(&elab.var_decl_types)),
+        ("typedef_types", ser(&elab.typedef_types)),
         ("parameters", ser(&elab.parameters)),
         ("instances", ser(&elab.instances)),
         ("nets", ser(&elab.nets)),
+        ("vector_nets", ser(&elab.vector_nets)),
+        ("resolved_net_kinds", ser(&elab.resolved_net_kinds)),
         ("port_aliases", ser(&elab.port_aliases)),
+        ("input_port_actuals", ser(&elab.input_port_actuals)),
         ("decl_sites", ser(&elab.decl_sites)),
         ("source_texts", ser(&elab.source_texts)),
         ("arrays", ser(&elab.arrays)),
+        ("unpacked_decl_dims", ser(&elab.unpacked_decl_dims)),
+        ("packed_full_dims", ser(&elab.packed_full_dims)),
+        ("packed_struct_fields", ser(&elab.packed_struct_fields)),
+        (
+            "packed_signal_elem_widths",
+            ser(&elab.packed_signal_elem_widths),
+        ),
+        ("property_decls", ser(&elab.property_decls)),
+        ("property_params", ser(&elab.property_params)),
         ("two_state_signals", ser(&elab.two_state_signals)),
     ];
     rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
     eprintln!(
-        "[MEM-CENSUS] === elaborated design (serialized MB) — {} signals, {} always, {} pending always, {} pending initial, {} pending CA ===",
+        "[MEM-CENSUS] === elaborated design (serialized MB) — {} signals, {} CA, {} always, {} pending always, {} pending initial, {} pending CA, {} deferred fns, {} deferred tasks ===",
         elab.signals.len(),
+        elab.continuous_assigns.len(),
         elab.always_blocks.len(),
         elab.pending_always.len(),
         elab.pending_initial.len(),
-        elab.pending_cont_assign.len()
+        elab.pending_cont_assign.len(),
+        elab.deferred_function_bodies.len(),
+        elab.deferred_task_bodies.len(),
     );
-    for (name, b) in rows.iter().take(12) {
-        eprintln!("[MEM-CENSUS] {:>9.1} MB  {}", *b as f64 / 1048576.0, name);
+    for (name, b) in rows.iter().take(16) {
+        if *b > 0 {
+            eprintln!("[MEM-CENSUS] {:>9.1} MB  {}", *b as f64 / 1048576.0, name);
+        }
     }
     use std::mem::size_of;
     eprintln!(
-        "[MEM-CENSUS] node sizes: Expression={} ExprKind={} HierarchicalIdentifier={} HierPathSegment={} Identifier={} Statement={} StatementKind={} Span={} Signal={} Value={}",
+        "[MEM-CENSUS] node sizes: Expression={} ExprKind={} HierarchicalIdentifier={} HierPathSegment={} Identifier={} Statement={} StatementKind={} Span={} ContinuousAssignment={} PendingContAssign={} ElabInstance={} Signal={} Value={}",
         size_of::<ast::expr::Expression>(),
         size_of::<ast::expr::ExprKind>(),
         size_of::<ast::expr::HierarchicalIdentifier>(),
@@ -1123,6 +1278,9 @@ fn elab_census(elab: &elaborate::ElaboratedModule) {
         size_of::<ast::stmt::Statement>(),
         size_of::<ast::stmt::StatementKind>(),
         size_of::<ast::Span>(),
+        size_of::<elaborate::ContinuousAssignment>(),
+        size_of::<elaborate::PendingContAssign>(),
+        size_of::<elaborate::ElabInstance>(),
         size_of::<elaborate::Signal>(),
         size_of::<xezim_core::Value>(),
     );
@@ -1360,6 +1518,7 @@ fn simulate_multi_inner(
     profile_input: Option<&str>,
     collapse_islands: bool,
 ) -> Result<compiler::Simulator, String> {
+    xezim_core::elaborate::set_vpi_net_drivers(compiler::simulator::foreign_libraries_configured());
     let _oom_trace = xezim_core::oom_trace::session();
     let total_start = WallTimer::now();
     let compilation_start = WallTimer::now();
@@ -1368,20 +1527,34 @@ fn simulate_multi_inner(
     // (`lhs = #d rhs`); canonicalize them into a marker call the simulator
     // implements (see `intra_delay`) before parsing.
     let raw_sources = sources;
-    let sources: Vec<String> = sources
-        .iter()
-        .map(|s| intra_delay::rewrite_intra_assignment_delays(s))
-        .collect();
+    let rewritten_sources: Option<Vec<String>> = {
+        let mut owned: Option<Vec<String>> = None;
+        for (idx, s) in raw_sources.iter().enumerate() {
+            if let std::borrow::Cow::Owned(rewritten) =
+                intra_delay::rewrite_intra_assignment_delays_cow(s)
+            {
+                let vec = owned.get_or_insert_with(|| raw_sources[..idx].to_vec());
+                vec.push(rewritten);
+            } else if let Some(vec) = owned.as_mut() {
+                vec.push(s.clone());
+            }
+        }
+        owned
+    };
+    let sources: &[String] = rewritten_sources.as_deref().unwrap_or(raw_sources);
     // The driver's own preprocessing pass (main.rs), reusable when the
     // rewrite above left every source untouched.
-    let mut pre = take_preprocessed(raw_sources, source_paths, include_dirs, defines)
-        .filter(|_| sources.as_slice() == raw_sources);
+    let mut pre = if rewritten_sources.is_none() {
+        take_preprocessed(raw_sources, source_paths, include_dirs, defines)
+    } else {
+        None
+    };
     let cache = design_cache_config();
     if pre.is_none() {
         // One pass serves the cache key, the intra-assignment delay rewrite
         // below and (on a miss) elaboration.
         pre = Some(xezim_core::preprocess_design(
-            &sources,
+            sources,
             source_paths,
             include_dirs,
             defines,
@@ -1394,8 +1567,9 @@ fn simulate_multi_inner(
     // a delay already rewritten is left alone.
     if let Some(p) = pre.as_mut() {
         for t in p.texts.iter_mut() {
-            let rewritten = intra_delay::rewrite_intra_assignment_delays(t);
-            if rewritten != *t {
+            if let std::borrow::Cow::Owned(rewritten) =
+                intra_delay::rewrite_intra_assignment_delays_cow(t)
+            {
                 *t = rewritten;
             }
         }
@@ -1405,7 +1579,7 @@ fn simulate_multi_inner(
     let cache_key = cache.as_ref().map(|config| {
         let (key, texts, maps) = design_cache_key(
             config,
-            &sources,
+            sources,
             source_paths,
             top_module_name,
             include_dirs,
@@ -1433,7 +1607,7 @@ fn simulate_multi_inner(
     };
 
     let elab = if let Some(mut elab) = cached_elab {
-        drop(sources);
+        drop(rewritten_sources);
         // The artifact skips the (large) preprocessed texts; refill them from
         // the cache-key pass so runtime diagnostics keep `file:line`
         // resolution on cache hits. `source_files` / `src_file_of_module`
@@ -1459,6 +1633,8 @@ fn simulate_multi_inner(
         }
         elab
     } else {
+        drop(cache_pp_texts);
+        drop(cache_line_maps);
         // Capture elaboration diagnostics so a future warm hit can replay them.
         if cache.is_some() {
             xezim_core::elab_diag_capture_begin();
@@ -1467,7 +1643,7 @@ fn simulate_multi_inner(
         // run in the same process/thread reports its own first five.
         xezim_core::elab_diag_reset_counts();
         let (definitions, mut elab) = xezim_core::parse_and_elaborate_multi_preprocessed(
-            &sources,
+            sources,
             top_module_name,
             include_dirs,
             source_paths,
@@ -1493,11 +1669,11 @@ fn simulate_multi_inner(
 
         // §18.5.1: recover any out-of-class constraint body that the class-table
         // repopulation in `inline_instantiations` dropped.
-        reinstall_ooc_constraint_bodies(&sources, source_paths, include_dirs, defines, &mut elab);
+        reinstall_ooc_constraint_bodies(sources, source_paths, include_dirs, defines, &mut elab);
         // The rewritten source texts are dead from here on (the elaborated
         // design keeps its own preprocessed copies for diagnostics); don't
         // carry a second copy of the whole design through simulation.
-        drop(sources);
+        drop(rewritten_sources);
 
         // Second-pass `should_fail` lint (additive — reuses the elaboration above,
         // no extra cost; does not alter elaborate/simulate behavior). Rejecting
@@ -1517,20 +1693,21 @@ fn simulate_multi_inner(
         defer_static_syscall_inits(&definitions, &mut elab);
         phase("constraint bodies, lint, static inits");
 
-        // Drop the parsed AST before constructing runtime state, and hand
-        // its pages back at once: the allocator would otherwise keep them
-        // resident for its purge delay, right while `Simulator::new` makes
-        // its largest fresh allocations, and peak RSS would carry both.
+        // Drop the parsed AST and scope trees before constructing runtime
+        // state, and hand their pages back at once: the allocator would
+        // otherwise keep them resident for its purge delay, right while
+        // `Simulator::new` makes its largest fresh allocations, and peak RSS
+        // would carry both.
         drop(definitions);
+        xezim_core::scope_tree::clear();
         xezim_core::release_free_memory();
         rss_trace("parsed AST dropped");
         phase("parsed AST dropped");
 
         if let Some((config, key)) = cache.as_ref().zip(cache_key.as_deref()) {
-            // Pending rewrite contexts are intentionally omitted from the
-            // artifact format; materialize them before publishing a complete
-            // elaborated design.
-            elab.materialize_pending();
+            // `ElaboratedModule`'s serializer streams pending bodies directly
+            // into the cache artifact without eagerly materializing them in
+            // memory, so `Simulator::new` keeps lazy pending drains too (#721).
             // Fold the captured elaboration diagnostics into the artifact so a
             // later warm hit replays them instead of running silent.
             elab.elab_diagnostics = xezim_core::elab_diag_capture_take();
@@ -1555,7 +1732,7 @@ fn simulate_multi_inner(
         (elab, None, None, Vec::new())
     };
 
-    let mut sim = compiler::Simulator::new(elab, max_time);
+    let mut sim = compiler::Simulator::new_for_sdf(elab, max_time, sdf_file.is_some());
     sim.sc_bridge = pre_sc_bridge;
     sim.sc_link = pre_sc_link;
     sim.sc_islands = pre_sc_islands;
@@ -1594,7 +1771,7 @@ fn simulate_multi_inner(
         let select = sdf_select.unwrap_or(xezim_core::sdf::DelaySelect::Typ);
         // SDF values scale to the simulation tick (the finest precision in
         // the design), like every other delay.
-        let annotation = xezim_core::sdf::annotate_sdf(&sdf, sim.tick_s, select);
+        let annotation = sim.resolve_sdf(sdf, select, None);
         sim.sdf_annotation = Some(annotation);
     }
     sim.compile();
@@ -1683,9 +1860,17 @@ fn simulate_multi_inner(
     sim.simulate();
     rss_trace("simulated");
     if std::env::var_os("XEZIM_MEM_CENSUS").is_some() {
+        let (named_widths, width_ranges) = sim.widths.storage_counts();
         eprintln!(
-            "[MEM-CENSUS] end of run: runtime name->value map {} entries; {}",
+            "[MEM-CENSUS] signal widths: {} logical entries ({} named, {} fixed-array ranges)",
+            sim.widths.len(), named_widths, width_ranges
+        );
+        let named = sim.signals.map_entries().count();
+        eprintln!(
+            "[MEM-CENSUS] end of run: runtime name->value map {} entries ({} named, {} dense); {}",
             sim.signals.len(),
+            named,
+            sim.signals.len() - named,
             sim.class_heap_census()
         );
     }
@@ -1736,7 +1921,7 @@ fn elab_top_ports(elab: &elaborate::ElaboratedModule) -> Vec<sc_bridge::TopPort>
         out.push(sc_bridge::TopPort {
             name: name.to_string(),
             dir: sd,
-            width: sig.value.width,
+            width: sig.value.width(),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1913,7 +2098,7 @@ fn bootstrap_sc_cosim(
             elab.instances
                 .iter()
                 .filter(|inst| inst.def_name == m)
-                .map(|inst| inst.path.clone())
+                .map(|inst| inst.path.to_string())
                 .collect()
         } else {
             Vec::new()
@@ -2015,9 +2200,10 @@ fn bootstrap_sc_cosim(
             .instances
             .iter()
             .filter(|inst| {
-                sc_set.contains(inst.def_name.as_str()) && !created_leaves.contains(&inst.path)
+                sc_set.contains(inst.def_name.as_str())
+                    && !created_leaves.contains(inst.path.as_str())
             })
-            .map(|inst| (inst.path.clone(), inst.def_name.clone()))
+            .map(|inst| (inst.path.to_string(), inst.def_name.to_string()))
             .collect();
         for (inst_path, def_name) in pending_leaves {
             if !created_leaves.insert(inst_path.clone()) {

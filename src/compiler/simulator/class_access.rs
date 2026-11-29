@@ -294,15 +294,17 @@ impl Simulator {
             .cloned()
     }
 
-    /// The covergroup instance of a `cg.option.<name>` access.
+    /// The covergroup instance of a `cg.option.<name>` access: the path
+    /// before `option`, so `o.cc.option.<name>` reaches a covergroup held
+    /// by a class object. The caller checks the `option` segment.
     pub(super) fn cg_option_target(&mut self, hier: &HierarchicalIdentifier) -> Option<usize> {
-        if hier.path.iter().any(|s| !s.selects.is_empty()) {
+        if hier.path.len() < 3 || hier.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }
         let head = Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
                 root: hier.root.clone(),
-                path: vec![hier.path[0].clone()],
+                path: hier.path[..hier.path.len() - 2].to_vec(),
                 span: hier.span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
@@ -315,7 +317,9 @@ impl Simulator {
     }
 
     /// §19.7 `cg.option.<name>`: the value set at run time, else by the
-    /// covergroup body, else the option's default.
+    /// covergroup body, else the option's default. A body option is read in
+    /// the instance's own scope (`cg_bin_scope`), so one set from a
+    /// constructor argument reads back as the value the coverage uses.
     pub(super) fn cg_option_read(&mut self, idx: usize, field: &str) -> Option<Value> {
         let inst = self.cg_heap.get(idx)?.as_ref()?;
         if let Some(v) = inst.options.get(field) {
@@ -328,7 +332,27 @@ impl Simulator {
             })
         });
         if let Some(e) = body {
-            return Some(self.eval_expr(&e));
+            let scope = Self::cg_bin_scope(inst);
+            if scope.is_empty() {
+                return Some(self.eval_expr(&e));
+            }
+            let frame = scope.iter().cloned().collect();
+            let owner = inst.owner;
+            let scope_hint = inst
+                .cg_name
+                .rsplit_once('.')
+                .filter(|_| !inst.cg_name.contains("::"))
+                .map(|(scope, _)| scope.to_string());
+            let saved_hint = scope_hint.map(|scope| self.name_resolve_hint.replace(Some(scope)));
+            self.push_local_frame(frame);
+            self.this_stack.push(owner);
+            let value = self.eval_expr(&e);
+            self.this_stack.pop();
+            self.pop_local_frame();
+            if let Some(saved_hint) = saved_hint {
+                self.name_resolve_hint.replace(saved_hint);
+            }
+            return Some(value);
         }
         let n = match field {
             "weight" | "at_least" => 1,
@@ -495,7 +519,7 @@ impl Simulator {
                     return None;
                 }
                 if let Some(inst) = self.instance_by_path(cur) {
-                    break inst.def_name.clone();
+                    break inst.def_name.to_string();
                 }
                 match cur.rsplit_once('.') {
                     Some((p, _)) => cur = p,
@@ -725,7 +749,7 @@ impl Simulator {
                 // §3.12.1: the unit's storage has this flat name; a scope
                 // hint must not find a module's declaration of the name.
                 if self.unit_scope_decl_exists(bare) {
-                    stripped.root = Some("$root".to_string());
+                    stripped.root = Some(crate::ast::expr::HierRoot::Root);
                 }
                 stripped.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 stripped.cached_resolved_name = crate::ast::cache::NameCache::new();
@@ -760,10 +784,22 @@ impl Simulator {
 
     #[inline]
     pub(super) fn instance_by_path(&self, path: &str) -> Option<&crate::elaborate::ElabInstance> {
-        self.instance_path_order
-            .binary_search_by(|&idx| self.module.instances[idx].path.as_str().cmp(path))
-            .ok()
-            .map(|pos| &self.module.instances[self.instance_path_order[pos]])
+        self.instance_index_by_path(path)
+            .map(|idx| &self.module.instances[idx])
+    }
+
+    /// The index in `module.instances` of the first instance whose path is
+    /// `path`, as a scan in declaration order finds it: `instance_path_order`
+    /// is sorted by path and then by index, so the first entry not below
+    /// `path` is that instance.
+    #[inline]
+    pub(super) fn instance_index_by_path(&self, path: &str) -> Option<usize> {
+        let order = &self.instance_path_order;
+        let pos = order.partition_point(|&idx| self.module.instances[idx].path.as_str() < path);
+        order
+            .get(pos)
+            .copied()
+            .filter(|&idx| self.module.instances[idx].path == path)
     }
 
     /// §25.5: a modport-qualified hierarchical reference (`inst.mp.var`)
@@ -793,7 +829,7 @@ impl Simulator {
             let is_modport = self.instance_by_path(&prefix).is_some_and(|inst| {
                 self.module
                     .modport_member_dirs
-                    .contains_key(&(inst.def_name.clone(), segs[i].to_string()))
+                    .contains_key(&(inst.def_name.to_string(), segs[i].to_string()))
             });
             if is_modport {
                 segs.remove(i);
@@ -1717,25 +1753,37 @@ impl Simulator {
                 width,
             } => {
                 let (sv, sx) = self.vector_ref_bits(s, width);
-                let (tv, tx) = self.vector_ref_bits(t, width);
-                let (ev, ex) = self.vector_ref_bits(e, width);
                 let mask = if width == 64 {
                     u64::MAX
                 } else {
                     (1u64 << width) - 1
                 };
+                // Each lane has its own select. Uniform known selects only
+                // need one data slice, including its X/Z plane.
+                if sx == 0 && (sv == 0 || sv == mask) {
+                    let (v, x) = self.vector_ref_bits(if sv == 0 { e } else { t }, width);
+                    return (dst, width, v & mask, x & mask);
+                }
+                let (tv, tx) = self.vector_ref_bits(t, width);
+                let (ev, ex) = self.vector_ref_bits(e, width);
+                if sx == 0 {
+                    return (
+                        dst,
+                        width,
+                        ((sv & tv) | (!sv & ev)) & mask,
+                        ((sv & tx) | (!sv & ex)) & mask,
+                    );
+                }
                 let known_one = sv & !sx & mask;
                 let known_zero = !sv & !sx & mask;
-                let equal = !(tv ^ ev | tx ^ ex) & mask;
-                let unknown_equal = sx & equal;
+                // On an ambiguous select only equal known data bits survive
+                // the conditional merge (Table 11-21), including for Z/Z.
+                let equal_known = !(tv ^ ev | tx | ex) & mask;
                 (
                     dst,
                     width,
-                    (known_one & tv) | (known_zero & ev) | (unknown_equal & tv),
-                    (known_one & tx)
-                        | (known_zero & ex)
-                        | (unknown_equal & tx)
-                        | (sx & !equal & mask),
+                    (known_one & tv) | (known_zero & ev) | (sx & equal_known & tv),
+                    (known_one & tx) | (known_zero & ex) | (sx & !equal_known & mask),
                 )
             }
         };
@@ -1767,7 +1815,8 @@ impl Simulator {
         } else {
             ((1u64 << width) - 1) << dst.lo
         };
-        if (base_v ^ new_v) & mask == 0 && (base_x ^ new_x) & mask == 0 {
+        let changed = ((base_v ^ new_v) | (base_x ^ new_x)) & mask;
+        if changed == 0 {
             return false;
         }
         // §10.6.2: a forced net keeps its forced value against its gate driver.
@@ -1785,7 +1834,7 @@ impl Simulator {
         self.signal_table[id].is_signed = self.signal_signed[id];
         self.sync_mirror(id);
         self.table_modified = true;
-        self.after_signal_write_premirrored(id);
+        self.after_signal_write_premirrored_masked(id, changed);
         true
     }
 }

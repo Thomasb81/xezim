@@ -39,7 +39,21 @@ use serde::ser::{SerializeSeq, Serializer};
 // §8.23 / §25.9: ClassMemberNames::vif_typedef_leaves.
 // §13.5.1: MethodAdmission::coll_formal_positions.
 // §14.16.2: Simulator::clocking_select_due, the pending clocking select drives.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x10";
+// §9.4.2 / §9.3.2: Simulator::prev_wide holds a wide signal only once it is sampled; the
+// frame cache of a synchronous fork child is rebuilt, not carried (#721).
+// Preserve declaration-scope typedefs across procedural shadowing (§6.18).
+// §10.9.1, §26.3 / §9.4.2: named assignment pattern keys carry a bound type name; the guard
+// and value expressions of an event term are shared.
+// §9.2.2.2: Simulator::comb_time0_held, CombEntryCold::time0_effects.
+// §16.4.2: DeferredReport::stat_key, ::stat_kind and ::stat_loc, counted when the report matures.
+// §19.5: covergroup instances retain the real-valued coverpoint set.
+// Arm fanouts may retain the bit masks of their clocked readers.
+// Wide partial NBA profiling retains separate quiet and cloned counts.
+// §16.14.6: Simulator::delay_pids and ::delay_resumed, SvaClockedSite::tick_time.
+// §6.21: BlockScopeSave::static_hidden keeps each hidden static's position.
+// Per-frame VifAliasFrame, prop_vif_bindings, pending_vif_return, and LoopVarSnapshot replace flat vif keys.
+// Dynamic dependency masks, their controller tables and wide case-selector offsets.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x28";
 
 #[derive(Default)]
 struct Session {
@@ -152,6 +166,22 @@ fn restored(n: u32) -> Option<Arc<[Statement]>> {
     with(|s| s.restored.get(n as usize).map(|(l, _)| l.clone()))
 }
 
+/// Pack a 64-bit runtime `ForeachTail` body pointer id into the two `u32`
+/// halves of a synthetic `StatementKind::Null` marker's `Span` (#721).
+pub(in crate::compiler::simulator) fn encode_foreach_body_id(id: usize) -> crate::ast::Span {
+    let raw = id as u64;
+    crate::ast::Span {
+        start: raw as u32,
+        end: (raw >> 32) as u32,
+    }
+}
+
+/// Unpack a 64-bit runtime `ForeachTail` body pointer id from its synthetic
+/// `StatementKind::Null` marker's `Span`.
+pub(in crate::compiler::simulator) fn decode_foreach_body_id(span: crate::ast::Span) -> usize {
+    (((span.end as u64) << 32) | (span.start as u64)) as usize
+}
+
 /// §12.7.3: a `foreach` loop suspended in its body resumes through a
 /// `ForeachTail` whose body is a marker holding the address of the loop's
 /// body statement (see `run_process_stmts`). Point the markers of a list read
@@ -161,12 +191,12 @@ fn rewrite_markers(list: &mut Arc<[Statement]>) {
         return;
     };
     for st in stmts.iter_mut() {
-        if let StatementKind::ForeachTail { body, .. } = &mut st.kind
-            && matches!(body.kind, StatementKind::Null)
-            && body.span.end == 0
+        if let StatementKind::ForeachTail(ft) = &mut st.kind
+            && matches!(ft.body.kind, StatementKind::Null)
         {
-            match with(|s| s.remap.get(&body.span.start).copied()) {
-                Some(new) => body.span.start = new,
+            let old = decode_foreach_body_id(ft.body.span);
+            match with(|s| s.remap.get(&old).copied()) {
+                Some(new) => ft.body.span = encode_foreach_body_id(new),
                 None => with(|s| s.unresolved += 1),
             }
         }
@@ -678,6 +708,7 @@ checkpoint_once_cells!(
     param_leaf_index_cell,
     var_decl_leaf_index_cell,
     vif_capable_statics,
+    scoped_unpacked_leaves,
     iface_instance_paths,
     iface_by_token,
     iface_path_parts,
@@ -945,6 +976,14 @@ impl Simulator {
             let inline_bits = std::mem::take(&mut self.signal_inline_bits);
             let has_xz = std::mem::take(&mut self.signal_has_xz);
             self.checkpoint_decode_state(&mut fields)?;
+            self.restore_class_width_ranges();
+            // Resolve backend choices against this run's available native slots.
+            // Keep two-state islands, which carry their portable instructions.
+            for plan in &mut self.comb_plan {
+                if matches!(plan, CombPlan::Jit | CombPlan::Tpl | CombPlan::Interp) {
+                    *plan = CombPlan::Unresolved;
+                }
+            }
             self.refill_inline_bits(inline_bits)?;
             refill_in_place(&mut self.signal_has_xz, has_xz, "signal_has_xz")?;
             #[cfg(feature = "jit")]
@@ -973,15 +1012,38 @@ impl Simulator {
             }
             Ok(())
         })?;
+        self.signals.rebuild_owner_index();
+        self.rebuild_class_metadata_keys();
+        self.rebuild_mailbox_put_index();
         self.reopen_files(file.files)?;
+        self.unresolved_force_count = self.active_force_exprs.iter()
+            .filter(|entry| entry.has_unresolved_reads).count();
+        if !self.active_force_exprs.is_empty()
+            && self.active_force_signal_epochs.len() < self.signal_table.len()
+        {
+            self.active_force_signal_epochs
+                .resize(self.signal_table.len(), 0);
+        }
+        // §10.6.2: the writers index is built from the restored entry table.
+        self.comb_writer_index = None;
         // Caches keyed by an address in the run that wrote the checkpoint.
         self.recv_call_memo.clear();
+        // §23.10: the scopes that have parameters come from the restored table.
+        *self.decl_param_scope_cache.get_mut() = Default::default();
         // A checkpoint is taken at the end of a time slot, so every initial
         // block of the saving run had started; the bodies this build queued
         // for its own time 0 belong to no restored process.
         self.lazy_initial.clear();
         // #1149: the listed-once bits of the restored deferred reads.
         self.rebuild_deferred_proc_seen();
+        // A run that disables dynamic masking must remove the saved masks
+        // and restore the fused gate entries before rebuilding its routes.
+        if !self.ctl_on {
+            self.ctl_revert();
+        }
+        // Rebuild the derived edge routes and gate queues together after restore.
+        self.gate_lane_valid = false;
+        self.build_mux_guards();
         self.method_plans.borrow_mut().clear();
         self.fsm_clobber_cache.clear();
         // Annex D.9 / §8.3: this derived index borrows the class table.
@@ -1062,13 +1124,19 @@ impl Simulator {
     /// lists in the order it reads them, so an entry is never left out of
     /// the stream once its owner is numbered: the lists after it would be
     /// numbered one too high on restore, and a `Seen` reference would name
-    /// the wrong list or none. An entry whose key statement is not in its
-    /// owner list (a fork child's frame owns itself, and its key is the
-    /// statement the frame was cloned from) cannot be carried over, so it
-    /// gets `NO_NODE`, which a restore skips, and no frame.
+    /// the wrong list or none. Fork entries retain the original child list,
+    /// so their source nodes can be located too. Any entry whose key is
+    /// absent from its owner gets `NO_NODE`, which a restore skips, and
+    /// no frame; numbering still includes that owner.
     fn checkpoint_cont_cache(&self) -> Vec<ContCacheEntry> {
         let mut out = Vec::new();
         for (&(node, kind), (owner, frame)) in &self.blocking_cont_cache {
+            // Callable syntax is rebuilt separately on restore. Rebuild
+            // this derived cache too; live children own their continuations.
+            // Skip before numbering lists, not after creating a New reference.
+            if kind == super::process_scopes::SYNCHRONOUS_FORK_FRAME_KIND {
+                continue;
+            }
             let owner = stmts_ref(owner);
             let owner_n = match &owner {
                 StmtsRef::New(..) => with(|s| s.saved.len() as u32 - 1),
@@ -1111,7 +1179,7 @@ impl Simulator {
             let (Some(owner), Some(frame)) = (admit_ref(e.owner), admit_ref(e.frame)) else {
                 continue;
             };
-            if e.node == NO_NODE {
+            if e.node == NO_NODE || e.kind == super::process_scopes::SYNCHRONOUS_FORK_FRAME_KIND {
                 continue;
             }
             let entry = with(|s| {
@@ -1175,6 +1243,7 @@ checkpoint_state!(
     armed_fast_skips,
     armed_input_bitmap,
     armed_input_blocks,
+    armed_input_masks,
     armed_input_ranges,
     array_elem_ids,
     array_local_packed_dims,
@@ -1188,6 +1257,10 @@ checkpoint_state!(
     await_waiters,
     bit_sens_pending,
     block_scope_saves,
+    case_ctl,
+    case_ctl_by_entry,
+    case_ctl_dsts,
+    case_ctl_rearm_pending,
     cg_event_waiters,
     cg_heap,
     cg_instance_event_waiters,
@@ -1240,6 +1313,7 @@ checkpoint_state!(
     comb_plan_abortn,
     comb_time0_deferred_done,
     comb_time0_fired,
+    comb_time0_held,
     compiled_class_method_ids,
     compiled_fast_calls,
     compiled_fast_static_calls,
@@ -1263,6 +1337,10 @@ checkpoint_state!(
     condition_waiters,
     constraint_mode_disabled,
     cross_block_wakeup_count,
+    ctl_dsts,
+    ctl_gates,
+    ctl_rearm_pending,
+    ctl_sig,
     current_auto_task,
     current_pid,
     current_scope,
@@ -1270,6 +1348,8 @@ checkpoint_state!(
     deferred_asserts,
     deferred_comb_pool,
     deferred_proc_entries,
+    delay_pids,
+    delay_resumed,
     delayed_nba,
     delayed_nba_queue,
     delayed_slice_chains,
@@ -1495,6 +1575,8 @@ checkpoint_state!(
     prof_fallback_insns,
     prof_insns_executed,
     prof_nba_elided,
+    prof_wide_nba_quiet,
+    prof_wide_nba_cloned,
     prof_observed_stores,
     prof_par_blocks,
     prof_par_dispatch_legacy,
@@ -1519,6 +1601,7 @@ checkpoint_state!(
     program_pid_scope,
     program_pids,
     prop_raw_ty_cache,
+    prop_vif_bindings,
     prop_width_memo,
     queue_elem_moves,
     queue_frame_saves,
@@ -1634,13 +1717,21 @@ checkpoint_state!(
     ts_asleep_edge,
     ts_comb,
     ts_comb_xb,
+    ts_ctl,
+    ts_ctl_by_entry,
+    ts_ctl_dsts,
+    ts_ctl_rearm_pending,
     ts_cur_eidx,
     ts_edge,
     ts_edge_abortn,
+    ts_edge_arena,
+    ts_edge_hdr,
+    ts_edge_hdr_tsx,
     ts_edge_xb,
     ts_exec_aborted,
     ts_hdr,
     ts_hdr_tsx,
+    ts_has_overflow,
     ts_last_xbail,
     ts_rec0,
     ts_regs,
@@ -1649,6 +1740,7 @@ checkpoint_state!(
     ts_wregs,
     ts_wregs8,
     ts_xregs,
+    declaration_typedefs,
     type_tables_gen,
     typedef_layouts_by_width,
     typedef_target_cache,
@@ -1659,9 +1751,7 @@ checkpoint_state!(
     var_type_args,
     var_typedef_types,
     vc_saved,
-    vif_key_scratch,
-    vif_local_names,
-    vif_return_pending,
+    pending_vif_return,
     vif_tokens_stored,
     viface_var_aliases,
     virtual_iface_bindings,

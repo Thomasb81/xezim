@@ -222,6 +222,8 @@ impl Simulator {
     /// name is looked up.
     pub(super) fn declare_enum_constant(&mut self, name: &str, v: Value) {
         self.module.parameters.insert(name.to_string(), v.clone());
+        // The scopes that have parameters now include the constant's.
+        self.decl_param_scope_cache.get_mut().note_param(name);
         self.set_signal_value_by_name(name, v);
     }
 

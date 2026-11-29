@@ -39,7 +39,11 @@ impl Simulator {
     /// in memory, which cost 0.6% more instructions on a design with 288
     /// named properties.
     pub(super) fn fold_named_sva_members(module: &mut ElaboratedModule) {
-        if !module.property_decls.values().any(Self::has_member_access) {
+        if !module
+            .property_decls
+            .values()
+            .any(|body| Self::has_member_access(body))
+        {
             return;
         }
         // §3.12.1: keep `$unit::x` where the scope shadows `x`, as the
@@ -58,7 +62,8 @@ impl Simulator {
                     &HashMap::default(),
                     &unit,
                     &HashMap::default(),
-                );
+                )
+                .into();
             }
         }
     }
@@ -200,14 +205,114 @@ impl Simulator {
         }
     }
 
+    /// §16.8, §16.12, §26.3: the `property_decls` key of the named sequence
+    /// or property a reference names: `name`, or `pkg::name` when it is
+    /// qualified by its package (as written, or as the elaborator spells a
+    /// reference to a name two packages declare), so each package keeps its
+    /// own body.
+    pub(super) fn sva_named_key(&self, e: &Expression) -> Option<String> {
+        let qualified = |pkg: &str, leaf: &str| {
+            let q = format!("{pkg}::{leaf}");
+            self.module.property_decls.contains_key(&q).then_some(q)
+        };
+        match &e.kind {
+            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                match h.path.as_slice() {
+                    [one] => Some(one.name.name.clone()),
+                    [pkg, leaf] => qualified(&pkg.name.name, &leaf.name.name),
+                    _ => None,
+                }
+            }
+            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    qualified(&h.path[0].name.name, &member.name)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// §16.8, §16.12: the actual argument of each formal of the named
+    /// sequence or property `key` in an instance with the arguments `args`:
+    /// bound by position or by name (`.x(a)`), and the declaration's default
+    /// actual argument for a formal the instance leaves out. A default may
+    /// name an earlier formal, which takes that formal's actual.
+    pub(super) fn sva_bind_actuals(
+        &self,
+        key: &str,
+        args: &[Expression],
+    ) -> HashMap<String, Expression> {
+        let formals: &[String] = self
+            .module
+            .property_params
+            .get(key)
+            .map_or(&[], |v| v.as_ref());
+        let mut map: HashMap<String, Expression> = HashMap::default();
+        for (i, a) in args.iter().enumerate() {
+            match &a.kind {
+                ExprKind::NamedArg { name, expr } => {
+                    if let Some(e) = expr
+                        && !matches!(e.kind, ExprKind::Empty)
+                    {
+                        map.insert(name.name.clone(), (**e).clone());
+                    }
+                }
+                ExprKind::Empty => {}
+                _ => {
+                    if let Some(f) = formals.get(i) {
+                        map.insert(f.clone(), a.clone());
+                    }
+                }
+            }
+        }
+        if let Some(defaults) = self.module.property_param_defaults.get(key) {
+            for (f, d) in formals.iter().zip(defaults) {
+                if let Some(d) = d
+                    && !map.contains_key(f)
+                {
+                    let d = super::elaborate::rewrite_expr(
+                        d,
+                        "",
+                        &map,
+                        &std::collections::HashSet::new(),
+                        &HashMap::default(),
+                    );
+                    map.insert(f.clone(), d);
+                }
+            }
+        }
+        map
+    }
+
+    /// §16.8: the body of the named sequence or property `key` for an
+    /// instance written without an argument list: each formal with a default
+    /// actual argument replaced by it.
+    pub(super) fn sva_body_with_defaults(&self, key: &str) -> Option<Expression> {
+        let body = self.module.property_decls.get(key)?;
+        if !self.module.property_param_defaults.contains_key(key) {
+            return Some(body.as_ref().clone());
+        }
+        let map = self.sva_bind_actuals(key, &[]);
+        Some(super::elaborate::rewrite_expr(
+            body,
+            "",
+            &map,
+            &std::collections::HashSet::new(),
+            &HashMap::default(),
+        ))
+    }
+
     pub(super) fn sva_expand_named(&self, e: &Expression, depth: u32) -> Expression {
         if depth > 16 {
             return e.clone();
         }
         match &e.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                let name = h.path[0].name.name.as_str();
-                if self.module.sequences.contains(name)
+            ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+                if let Some(key) = self.sva_named_key(e) =>
+            {
+                let name = key.as_str();
+                if self.module.has_named_sva(name)
                     && self
                         .module
                         .property_params
@@ -219,31 +324,24 @@ impl Simulator {
                         return self.sva_expand_named(&inner, depth + 1);
                     }
                 }
+                // §16.8: an instance without an argument list takes every
+                // default actual argument.
+                if self.module.has_named_sva(name)
+                    && self.module.property_param_defaults.contains_key(name)
+                    && let Some(body) = self.sva_body_with_defaults(name)
+                {
+                    let inner = Self::sva_unclocked(&body);
+                    return self.sva_expand_named(&inner, depth + 1);
+                }
                 e.clone()
             }
             // `s(x, y)`: a named sequence / property with formals — the
             // body with the actuals substituted.
             ExprKind::Call { func, args } => {
-                let name = match &func.kind {
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                        Some(h.path[0].name.name.clone())
-                    }
-                    _ => None,
-                };
+                let name = self.sva_named_key(func);
                 if let Some(name) = name {
                     if let Some(body) = self.module.property_decls.get(&name).cloned() {
-                        let formals = self
-                            .module
-                            .property_params
-                            .get(&name)
-                            .cloned()
-                            .unwrap_or_default();
-                        let mut map: HashMap<String, Expression> = HashMap::default();
-                        for (i, f) in formals.iter().enumerate() {
-                            if let Some(actual) = args.get(i) {
-                                map.insert(f.clone(), actual.clone());
-                            }
-                        }
+                        let map = self.sva_bind_actuals(&name, args);
                         let body = super::elaborate::rewrite_expr(
                             &body,
                             "",
@@ -905,6 +1003,42 @@ impl Simulator {
         self.active_sva_site = prev_active;
         *self.activation_scope.borrow_mut() = prev_scope;
         disabled
+    }
+
+    /// A guard made of reads and operators has nothing to do when there
+    /// are no attempts or matured procedural instances (§16.12).
+    pub(super) fn sva_quiet_disable(expr: &Expression) -> bool {
+        use crate::ast::expr::{BinaryOp as B, UnaryOp as U};
+        match &expr.kind {
+            ExprKind::Number(_) => true,
+            ExprKind::SystemCall { name, args } => name == SVA_SIG_MARKER && args.len() == 1,
+            ExprKind::Paren(inner) => Self::sva_quiet_disable(inner),
+            ExprKind::Unary { op, operand } if matches!(op, U::LogNot | U::BitNot) => {
+                Self::sva_quiet_disable(operand)
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    B::LogAnd
+                        | B::LogOr
+                        | B::BitAnd
+                        | B::BitOr
+                        | B::BitXor
+                        | B::BitXnor
+                        | B::Eq
+                        | B::Neq
+                        | B::CaseEq
+                        | B::CaseNeq
+                        | B::Lt
+                        | B::Leq
+                        | B::Gt
+                        | B::Geq
+                ) =>
+            {
+                Self::sva_quiet_disable(left) && Self::sva_quiet_disable(right)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn sva_cancel_disabled(&mut self, i: usize) -> bool {
@@ -1837,6 +1971,9 @@ impl Simulator {
     }
 
     fn sva_event_value(&mut self, event: &SvaClockEvent) -> Value {
+        if let Some(id) = event.scalar_clock_id {
+            return self.sva_signal_value(id);
+        }
         match &event.signal {
             Some(name) => self
                 .get_signal_value_by_name(name)
@@ -1850,6 +1987,11 @@ impl Simulator {
     pub(super) fn sva_events_fired(&mut self, events: &mut [SvaClockEvent]) -> bool {
         let mut fired = false;
         for event in events {
+            if let Some(id) = event.scalar_clock_id
+                && self.signal_table[id].get_bit_code(0) == event.previous.get_bit_code(0)
+            {
+                continue;
+            }
             let current = self.sva_event_value(event);
             let bit = |v: &Value| match v.get_bit(0) {
                 LogicBit::Zero => 0,
@@ -1946,6 +2088,10 @@ impl Simulator {
         }
         let mut var_sels = Vec::new();
         for mut e in sels {
+            if matches!(e.kind, ExprKind::Ident(_)) {
+                self.sva_all_cells(&e, &mut sampled_ids);
+                continue;
+            }
             match Self::sva_sel_kind(&e) {
                 Some(true) => {
                     self.sva_cells(&e, &mut sampled_ids);
@@ -2022,6 +2168,11 @@ impl Simulator {
         // A procedural assertion registers while its procedure runs, which
         // for an edge-triggered procedure is at the tick that starts its
         // first attempt: take that edge as seen (§16.14.6).
+        // One reached after a delay is not at a tick: its first attempt
+        // waits for the clock's next event. A clock sampled at the start of
+        // the time step (`sva_clock_watch`) tells exactly instead.
+        let at_tick =
+            procedural && (self.settling || !self.delay_resumed.contains(&self.current_pid));
         let mut clock_events = Vec::with_capacity(events.len());
         for mut event in events {
             self.sva_fold_scopes(&mut event.expr);
@@ -2035,13 +2186,34 @@ impl Simulator {
                 }
                 _ => None,
             };
+            let scalar_clock_id = match &event.expr.kind {
+                ExprKind::SystemCall { name, args }
+                    if name == SVA_SIG_MARKER && args.len() == 1 =>
+                {
+                    Self::sva_signal_marker_id(args).filter(|&id| {
+                        self.signal_widths.get(id) == Some(&1) && !self.signal_real[id]
+                    })
+                }
+                _ => None,
+            };
             let mut clock_event = SvaClockEvent {
                 event,
                 signal,
                 previous: Value::all_x(1),
+                scalar_clock_id,
             };
             clock_event.previous = self.sva_event_value(&clock_event);
-            if procedural {
+            // A watched clock had its event in this time step only if it
+            // moved since the step began, whatever woke the procedure (a
+            // `go` that rises while `clk` is high is no tick of `clk`).
+            let slot_start = if procedural {
+                self.sva_clock_slot_start(&clock_event.event.expr)
+            } else {
+                None
+            };
+            if let Some(bit) = slot_start {
+                clock_event.previous.set_bit(0, bit);
+            } else if at_tick {
                 let bit = clock_event.previous.get_bit(0);
                 let opposite = match (clock_event.event.edge, bit) {
                     (Some(Edge::Posedge), LogicBit::One) => Some(LogicBit::Zero),
@@ -2065,6 +2237,7 @@ impl Simulator {
             Some(Edge::Negedge) => 1,
             _ => 2,
         };
+        let span_key = span_key as usize;
         let stat_key = Self::assert_stat_key(span_key, src);
         self.note_assert_label(stat_key, label);
         let async_abort = Self::sva_has_async_abort(&node);
@@ -2082,6 +2255,7 @@ impl Simulator {
             node: std::sync::Arc::new(node),
             async_abort,
             settled: Vec::new(),
+            quiet_disable: disable.as_ref().is_some_and(Self::sva_quiet_disable),
             disable,
             fired: false,
             attempts: Vec::new(),
@@ -2100,6 +2274,7 @@ impl Simulator {
             procedural,
             captured,
             matured: Vec::new(),
+            tick_time: None,
             explicit_disable,
             disable_scope,
             ctl,
@@ -2159,19 +2334,19 @@ impl Simulator {
         stat.kind = kind;
         if outcome {
             stat.pass_count += 1;
-            self.fire_sva_action(site_idx, true);
+            self.fire_sva_action(site_idx, true, false);
         } else if kind != 2 {
             stat.fail_count += 1;
-            self.fire_sva_action(site_idx, false);
+            self.fire_sva_action(site_idx, false, false);
         }
     }
 
-    pub(super) fn fire_sva_action(&mut self, site_idx: usize, passed: bool) {
+    pub(super) fn fire_sva_action(&mut self, site_idx: usize, passed: bool, vacuous: bool) {
         // §20.12 PassOff/FailOff, decided when the attempt finishes.
         if self.assert_ctl_on {
             let st = self.sva_site_ctl(site_idx);
             if !(if passed {
-                st.pass_action(false)
+                st.pass_action(vacuous)
             } else {
                 st.fail_action()
             }) {
@@ -2248,15 +2423,20 @@ impl Simulator {
             e.kind,
             ExprKind::Index { .. } | ExprKind::RangeSelect { .. } | ExprKind::MemberAccess { .. }
         );
-        if chain
-            && Self::sva_sel_root(e).is_some_and(|h| {
-                let n = self.resolve_hier_name(h);
-                self.array_first_id.contains_key(n.as_ref())
-                    || self.module.arrays.contains_key(n.as_ref())
-                    || self.module.arrays_2d.contains_key(n.as_ref())
-                    || self.module.arrays_nd.contains_key(n.as_ref())
-            })
-        {
+        let array = Self::sva_sel_root(e).is_some_and(|h| {
+            let n = self.resolve_hier_name(h);
+            self.array_first_id.contains_key(n.as_ref())
+                || self.module.arrays.contains_key(n.as_ref())
+                || self.module.arrays_2d.contains_key(n.as_ref())
+                || self.module.arrays_nd.contains_key(n.as_ref())
+        });
+        // §16.5.1: the whole array (`v inside {m}`, `m == '{default: 0}`)
+        // reads every cell, each at its sampled value.
+        if array && matches!(e.kind, ExprKind::Ident(_)) {
+            out.push(e.clone());
+            return;
+        }
+        if chain && array {
             out.push(e.clone());
             let mut cur = e;
             loop {
@@ -2306,9 +2486,21 @@ impl Simulator {
                 sub(left);
                 sub(right);
             }
-            ExprKind::Concatenation(v)
-            | ExprKind::SystemCall { args: v, .. }
-            | ExprKind::Call { args: v, .. } => v.iter().for_each(&mut sub),
+            ExprKind::Concatenation(v) | ExprKind::SystemCall { args: v, .. } => {
+                v.iter().for_each(&mut sub)
+            }
+            // §7.12: an array method (`m.sum()`, `m.and()`, `m[1].min()`)
+            // reads the cells of its receiver.
+            ExprKind::Call { func, args } => {
+                if let Some(recv) = Self::sva_method_receiver(func) {
+                    sub(&recv);
+                }
+                args.iter().for_each(&mut sub);
+            }
+            ExprKind::WithClause { expr, filter } => {
+                sub(expr);
+                sub(filter);
+            }
             ExprKind::Replication { count, exprs } => {
                 sub(count);
                 exprs.iter().for_each(&mut sub);
@@ -2323,7 +2515,50 @@ impl Simulator {
                 sub(hi);
             }
             ExprKind::SvaClocked { body, .. } => sub(body),
+            ExprKind::AssignmentPattern(items) => items.iter().for_each(|it| sub(it.expr())),
+            ExprKind::TypedPattern { pattern, .. } => sub(pattern),
             _ => {}
+        }
+    }
+
+    /// The receiver of method call `func` (`m` of `m.sum()`, `m[1]` of
+    /// `m[1].min()`) as an expression `collect_sva_sels` can take: a select
+    /// chain over the array's name. `None` when `func` names no receiver.
+    fn sva_method_receiver(func: &Expression) -> Option<Expression> {
+        match &func.kind {
+            ExprKind::MemberAccess { expr, .. } => Some((**expr).clone()),
+            ExprKind::Ident(h) if h.path.len() >= 2 => {
+                let segs = &h.path[..h.path.len() - 1];
+                // Selects are allowed on the receiver's own segment only.
+                if segs[..segs.len() - 1].iter().any(|s| !s.selects.is_empty()) {
+                    return None;
+                }
+                let mut path = segs.to_vec();
+                let selects = std::mem::take(&mut path.last_mut()?.selects);
+                let base = HierarchicalIdentifier {
+                    root: h.root.clone(),
+                    path,
+                    span: h.span,
+                    cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                    cached_resolved_name: crate::ast::cache::NameCache::new(),
+                    bound: crate::ast::binding::Bound::UNSET,
+                };
+                let mut cur = Expression::new(ExprKind::Ident(base), func.span);
+                for sel in selects {
+                    if matches!(sel.kind, ExprKind::Range(..)) {
+                        return None;
+                    }
+                    cur = Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(cur),
+                            index: Box::new(sel),
+                        },
+                        func.span,
+                    );
+                }
+                Some(cur)
+            }
+            _ => None,
         }
     }
 
@@ -2436,7 +2671,45 @@ impl Simulator {
         if let Some(id) = self.resolve_signal_id(&name) {
             out.push(id);
         }
+        // A row of a multi-dimensional array (`m2[1] == m`, the receiver of
+        // `m2[1].sum()`) reads each of its cells.
+        if !self.module.arrays_2d.is_empty() || !self.module.arrays_nd.is_empty() {
+            out.extend(self.sva_row_cells(&name));
+        }
         Some(name)
+    }
+
+    /// The signal ids of the cells of row `row` (`m2[1]`, `m3[0][1]`) of a
+    /// fixed-size multi-dimensional unpacked array, in no particular order.
+    /// Empty for any other name.
+    fn sva_row_cells(&self, row: &str) -> Vec<usize> {
+        let Some((root, rest)) = row.split_once('[') else {
+            return Vec::new();
+        };
+        if !rest.ends_with(']') || rest.contains('.') {
+            return Vec::new();
+        }
+        if !self.module.arrays_2d.contains_key(root) && !self.module.arrays_nd.contains_key(root) {
+            return Vec::new();
+        }
+        let Some(dims) = self.module.unpacked_decl_dims.get(root) else {
+            return Vec::new();
+        };
+        let fixed = rest.matches('[').count() + 1;
+        if fixed >= dims.len() {
+            return Vec::new();
+        }
+        let mut names = vec![row.to_string()];
+        for &(l, r) in &dims[fixed..] {
+            names = names
+                .iter()
+                .flat_map(|n| (l.min(r)..=l.max(r)).map(move |i| Self::name_with_index(n, i)))
+                .collect();
+        }
+        names
+            .iter()
+            .filter_map(|n| self.resolve_signal_id(n))
+            .collect()
     }
 
     /// The index range of the unpacked array or sub-array `base` (`a`, or
@@ -2587,6 +2860,14 @@ impl Simulator {
                 self.collect_sva_signal_ids(hi, out);
             }
             ExprKind::SvaClocked { body, .. } => self.collect_sva_signal_ids(body, out),
+            // The operands of an assignment pattern (`m == '{a, b}`) are
+            // sampled like any other.
+            ExprKind::AssignmentPattern(items) => {
+                for it in items {
+                    self.collect_sva_signal_ids(it.expr(), out);
+                }
+            }
+            ExprKind::TypedPattern { pattern, .. } => self.collect_sva_signal_ids(pattern, out),
             _ => {}
         }
     }
@@ -3055,7 +3336,10 @@ impl Simulator {
             let fired = self.sva_events_fired(&mut events);
             self.sva_sites[i].events = events;
             if !fired {
-                self.sva_cancel_disabled(i);
+                let site = &self.sva_sites[i];
+                if !site.quiet_disable || !site.attempts.is_empty() || !site.matured.is_empty() {
+                    self.sva_cancel_disabled(i);
+                }
                 continue;
             }
             self.sva_sites[i].fired = true;
@@ -3086,17 +3370,31 @@ impl Simulator {
             }
             // Only the sites whose clock event was recorded tick. The others
             // check their asynchronous abort conditions (§16.12.14).
-            if !std::mem::take(&mut self.sva_sites[i].fired) {
+            let fired = std::mem::take(&mut self.sva_sites[i].fired);
+            // §16.14.6: an instance maturing in a time step whose tick has
+            // passed (one queued after a `#0`) starts its attempt at that
+            // tick; the attempts in flight have taken it already.
+            let late = !fired
+                && !self.sva_sites[i].matured.is_empty()
+                && self.sva_sites[i].tick_time == Some(self.time);
+            if !fired && !late {
                 if self.sva_sites[i].async_abort && !self.sva_sites[i].attempts.is_empty() {
                     self.sva_abort_step_site(i);
                 }
                 continue;
             }
+            self.sva_sites[i].tick_time = Some(self.time);
             let node = self.sva_sites[i].node.clone();
             // §16.12.14: attempts an abort settled since the last tick come
             // first; a `disable iff` at this tick does not reach them.
-            let settled = std::mem::take(&mut self.sva_sites[i].settled);
-            let settled_meta = std::mem::take(&mut self.sva_sites[i].settled_meta);
+            let (settled, settled_meta) = if late {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    std::mem::take(&mut self.sva_sites[i].settled),
+                    std::mem::take(&mut self.sva_sites[i].settled_meta),
+                )
+            };
             // LRM §16.5.1: the referenced-signal ids whose Preponed samples
             // this fire's predicates must read through the sampled-value overlay.
             let sampled_ids = std::mem::take(&mut self.sva_sites[i].sampled_ids);
@@ -3105,8 +3403,11 @@ impl Simulator {
             *self.activation_scope.borrow_mut() = Some(self.sva_sites[i].scope.clone());
             // LRM §16.9.3: refresh the past-value snapshots BEFORE anything
             // evaluates, so `$past(<sig>)` in a consequent that comes due
-            // this tick reads the previous cycle's sample too.
-            self.refresh_sva_past_snapshots(i, &sampled_ids);
+            // this tick reads the previous cycle's sample too. A late start
+            // reads the ones its tick took.
+            if !late {
+                self.refresh_sva_past_snapshots(i, &sampled_ids);
+            }
             // On a sampling edge, refresh sampled-value history before
             // evaluating a disable condition that refers to that history.
             if self.sva_cancel_disabled(i) {
@@ -3157,13 +3458,27 @@ impl Simulator {
             let saved = self.install_preponed(&sampled_ids);
             let mut attempts = std::mem::take(&mut self.sva_sites[i].attempts);
             let mut metas = self.sva_take_meta(i, attempts.len());
+            // A late start steps only the attempts it started (the last ones;
+            // a Kill or Reset from a start callback may have dropped them):
+            // the older ones took this tick's step already, and stay where
+            // assertion controls reach them.
+            let skip = if late {
+                attempts.len().saturating_sub(started)
+            } else {
+                0
+            };
             let mut results: Vec<SvaOutcome> = settled;
             let mut result_meta: Vec<SvaAttemptMeta> = settled_meta;
             result_meta.resize(results.len(), new_meta);
             let mut live: Vec<SvaState> = Vec::with_capacity(attempts.len());
             let mut live_meta: Vec<SvaAttemptMeta> = Vec::with_capacity(attempts.len());
             let all_matches = self.sva_sites[i].all_matches;
-            for (mut st, mut meta) in attempts.drain(..).zip(metas.drain(..)) {
+            for (k, (mut st, mut meta)) in attempts.drain(..).zip(metas.drain(..)).enumerate() {
+                if k < skip {
+                    live.push(st);
+                    live_meta.push(meta);
+                    continue;
+                }
                 meta.clock_steps += 1;
                 if all_matches {
                     let step = match (&*node, &mut st) {
@@ -3205,7 +3520,7 @@ impl Simulator {
             // still in flight after advancing; `sva_report_outcomes` reports
             // the ones it decided.
             if self.vpi_assert_on {
-                self.vpi_assert_fire_steps(i);
+                self.vpi_assert_fire_steps(i, skip);
             }
             self.sva_report_outcomes(i, results, result_meta);
             self.active_sva_site = prev_active;
@@ -3269,13 +3584,10 @@ impl Simulator {
                                 fail_count: 0,
                             });
                     stat.kind = site_kind;
-                    // §16.12.1: holds, but no pass action unless a
-                    // §20.12 PassOn enabled it for vacuous successes.
+                    // §20.11: an enabled vacuous pass action runs for assert and assume.
                     if site_kind != 2 {
                         stat.pass_count += 1;
-                        if self.assert_ctl_on && self.sva_site_ctl(i).pass_action(true) {
-                            self.fire_sva_action(i, true);
-                        }
+                        self.fire_sva_action(i, true, true);
                     }
                 }
             }
@@ -3415,12 +3727,17 @@ impl Simulator {
         if args.len() == 2 {
             return self.sva_lv_read(args);
         }
-        let id = match args.first().map(|a| &a.kind) {
-            Some(ExprKind::Number(NumberLiteral::Integer { value, .. })) => {
-                value.parse::<usize>().unwrap_or(usize::MAX)
-            }
-            _ => usize::MAX,
-        };
+        self.sva_signal_value(Self::sva_signal_marker_id(args).unwrap_or(usize::MAX))
+    }
+
+    fn sva_signal_marker_id(args: &[Expression]) -> Option<usize> {
+        match &args.first()?.kind {
+            ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn sva_signal_value(&self, id: usize) -> Value {
         let Some(v) = self.signal_table.get(id) else {
             return Value::new(1);
         };
@@ -3777,7 +4094,7 @@ impl Simulator {
                 .strip_prefix(top)
                 .map(|r| r.trim_start_matches('.'))
                 .unwrap_or(cur);
-            if rel.is_empty() || self.module.instances.iter().any(|i| i.path == rel) {
+            if rel.is_empty() || self.instance_by_path(&*rel).is_some() {
                 return None;
             }
             match cur.rfind('.') {

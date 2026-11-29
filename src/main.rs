@@ -246,6 +246,7 @@ fn print_usage() {
         eprintln!("  --relax-{}  Accept, with a warning: {}.", f.name, f.help);
         eprintln!("                   Also enabled by {}=1.", f.env);
     }
+    eprintln!("  --verilog-2005-initializers  Run .v module variable declaration assignments at time zero.");
     eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
     eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
     eprintln!("                   Also XEZIM_KEYWORDS=<ver>.");
@@ -286,6 +287,13 @@ fn print_usage() {
     eprintln!("  --dump-timescales  Print each module's timescale before the run (no source");
     eprintln!("                     $printtimescale needed); flags modules with no `timescale.");
     eprintln!("  --dpi-lib <so>   Load a DPI shared library (.so/.dylib/.dll)");
+    eprintln!("  <file>.c/.cc/.cpp/.cxx/.C  A DPI C/C++ source, on the command line or in a -f");
+    eprintln!("                   list: compiled with $CC/$CXX (else clang/clang++, else cc/c++)");
+    eprintln!("                   with xezim's svdpi.h and vpi_user.h on the include path,");
+    eprintln!("                   linked with any listed .o/.a into one library cached under");
+    eprintln!("                   $XEZIM_CACHE_DIR, $XDG_CACHE_HOME or ~/.cache (xezim/dpi),");
+    eprintln!("                   and loaded like --dpi-lib. A listed .so/.dylib/.dll is loaded");
+    eprintln!("                   as --dpi-lib");
     eprintln!("  --show-env-avail Print every XEZIM_* environment variable with a description");
     eprintln!("  --vpi-lib <so>   Load a VPI module and run its vlog_startup_routines (-m)");
     eprintln!("  --x-warn         Warn when a signal holding a valid 0/1 value takes an x bit");
@@ -348,6 +356,9 @@ fn print_usage() {
   -v <file>        Library file: modules compiled only to resolve instantiations
   --primitive-verbose  Show parse/adoption diagnostics for explicit -v files
   -y <dir>         Library directory: <module>.<ext> loaded on demand
+                   A library file sees only the command-line defines (+define+, -D)
+  --carry-src-macros  Also the macros the source files leave defined
+  --carry-lib-macros  Also those and the macros of the library files read before it
   +libext+<ext>+.. Extension list for -y search (replaces default .v/.sv/.V)
   +nospecify       Suppress specify-block path delays and timing checks (zero-delay gate sim)
   +delay_mode_zero Force all structural (specify/SDF) delays to 0 (fast functional GLS)
@@ -461,6 +472,8 @@ fn print_usage() {
     eprintln!("  -sv_seed <n|random>  Same as +seed=<n|random>; also -svseed, -seed and the");
     eprintln!("                   =<n> forms (-sv_seed=5), on the command line or in -f files");
     eprintln!("  -sv_lib <name>, -sv_root <dir>  DPI library <dir>/<name>.so (see --dpi-lib)");
+    eprintln!("  -CFLAGS \"<args>\", -LDFLAGS \"<args>\"  Extra compiler / linker arguments");
+    eprintln!("                   for the DPI C/C++ sources (-ccflags, -ldflags are the same)");
     eprintln!("  -logfile <file>  Same as -l (redirects; the terminal gets nothing)");
     eprintln!("  -c               With no file after it: accepted (batch mode is the only mode)");
     eprintln!(
@@ -734,13 +747,17 @@ fn push_plus_libext(arg: &str, lib_exts: &mut Option<Vec<String>>) {
 }
 
 /// The opt-in parser relaxations (`--relax-<name>`, one per
-/// `sv_parser::RelaxFlag`), `--no-config-keywords` and `--keywords=<ver>`
+/// `sv_parser::RelaxFlag`), keyword settings, and legacy initializers.
 /// (#608, #622-#629). True when `flag` is one of them.
 fn handle_relax_flag(flag: &str) -> bool {
     if let Some(name) = flag.strip_prefix("--relax-")
         && let Some(f) = sv_parser::relax_flags().into_iter().find(|f| f.name == name)
     {
         f.set(true);
+        return true;
+    }
+    if flag == "--verilog-2005-initializers" {
+        xezim_core::elaborate::set_verilog_2005_initializers(true);
         return true;
     }
     if flag == "--no-config-keywords" {
@@ -966,6 +983,19 @@ fn split_filelist_line(line: &str) -> Vec<String> {
     out
 }
 
+/// `--carry-src-macros` / `--carry-lib-macros`: the macros a `-v`/`-y`
+/// library file starts from besides the command-line defines. Either order
+/// of both gives `--carry-lib-macros`, which includes the other.
+fn raise_lib_macro_carry(flag: &str, carry: &mut xezim::LibraryMacroCarry) -> bool {
+    let mode = match flag {
+        "--carry-src-macros" => xezim::LibraryMacroCarry::Source,
+        "--carry-lib-macros" => xezim::LibraryMacroCarry::Library,
+        _ => return false,
+    };
+    *carry = (*carry).max(mode);
+    true
+}
+
 fn process_command_file(
     path: &str,
     source_files: &mut Vec<String>,
@@ -978,6 +1008,7 @@ fn process_command_file(
     lib_exts: &mut Option<Vec<String>>,
     nospecify: &mut bool,
     primitive_verbose: &mut bool,
+    lib_macro_carry: &mut xezim::LibraryMacroCarry,
     module_timescale_args: &mut Vec<String>,
     compat: &mut cli_compat::CompatArgs,
     incdir_rel: bool,
@@ -1137,6 +1168,7 @@ fn process_command_file(
                             lib_exts,
                             nospecify,
                             primitive_verbose,
+                            lib_macro_carry,
                             module_timescale_args,
                             compat,
                             nested_rel,
@@ -1168,6 +1200,7 @@ fn process_command_file(
                         lib_exts,
                         nospecify,
                         primitive_verbose,
+                        lib_macro_carry,
                         module_timescale_args,
                         compat,
                         false,
@@ -1185,6 +1218,7 @@ fn process_command_file(
                 "--primitive-verbose" => {
                     *primitive_verbose = true;
                 }
+                _ if raise_lib_macro_carry(t, lib_macro_carry) => {}
                 "-xenowarn" => {
                     xezim::set_implicit_net_warn(false);
                 }
@@ -1659,14 +1693,15 @@ fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<St
     let mut top_level_bind = false;
     // Open unit keywords, innermost last.
     let mut stack: Vec<&str> = Vec::new();
-    let mut prev: &str = "";
+    let mut prev_was_typedef = false;
     let mut i = 0usize;
     while i < toks.len() {
-        let t = &toks[i];
-        let text_s = t.text.as_str();
+        let t = toks[i];
+        let text_cow = toks.text(t);
+        let text_s = text_cow.as_ref();
         if matches!(t.kind, TK::Identifier | TK::EscapedIdentifier) {
             refs.insert(text_s.to_string());
-            prev = text_s;
+            prev_was_typedef = false;
             i += 1;
             continue;
         }
@@ -1685,10 +1720,10 @@ fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<St
             // interface scope for it, or the missing `endinterface` unbalances
             // everything that follows.
             let iface_class =
-                kind == "interface" && toks.get(i + 1).is_some_and(|n| n.text == "class");
+                kind == "interface" && toks.get(i + 1).is_some_and(|n| toks.text(n) == "class");
             // `typedef class C;` is a §6.18 forward declaration, not a
             // definition; the real one may live in another file entirely.
-            let fwd = kind == "class" && prev == "typedef";
+            let fwd = kind == "class" && prev_was_typedef;
             if !iface_class && !fwd {
                 let top_level = stack.iter().all(|s| *s == "package");
                 if top_level {
@@ -1696,13 +1731,13 @@ fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<St
                     // the name (`module automatic m`, `class static C`).
                     let mut j = i + 1;
                     while toks.get(j).is_some_and(|n| {
-                        matches!(n.text.as_str(), "static" | "automatic" | "virtual")
+                        matches!(toks.text(n).as_ref(), "static" | "automatic" | "virtual")
                     }) {
                         j += 1;
                     }
                     if let Some(n) = toks.get(j) {
                         if matches!(n.kind, TK::Identifier | TK::EscapedIdentifier) {
-                            declared.push(n.text.clone());
+                            declared.push(toks.text(n).into_owned());
                         }
                     }
                 }
@@ -1724,7 +1759,7 @@ fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<St
         } else if text_s == "bind" && stack.is_empty() {
             top_level_bind = true;
         }
-        prev = text_s;
+        prev_was_typedef = t.kind == TK::KwTypedef;
         i += 1;
     }
     (declared, refs, top_level_bind)
@@ -1810,13 +1845,14 @@ fn strip_duplicate_unit_typedefs(
         if td.forward || matches!(td.data_type, xezim::ast::types::DataType::Void(_)) {
             continue;
         }
+        let (start, end) = (td.span.start as usize, td.span.end as usize);
         if !seen.insert(td.name.name.clone())
-            && td.span.start < td.span.end
-            && td.span.end <= text.len()
-            && text.is_char_boundary(td.span.start)
-            && text.is_char_boundary(td.span.end)
+            && start < end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
         {
-            spans.push((td.span.start, td.span.end, td.name.name.clone()));
+            spans.push((start, end, td.name.name.clone()));
         }
     }
     if spans.is_empty() {
@@ -1991,13 +2027,13 @@ fn append_adopted_libs_to_merged(
         let _ = strip_duplicate_unit_typedefs(&primary, &mut seen_typedefs);
     }
     for (path, mods) in &adopted {
-        // Preprocess with the SAME context the -v/-y indexing pass used
-        // (fresh preprocessor, run include dirs, post-primary macro
-        // snapshot) so the appended text has its includes inlined and
-        // macros expanded. Raw bytes broke the standalone re-compile the
-        // moment merged.sv left the original directory: the library's
-        // relative include paths no longer resolved and its macros came
-        // out undefined.
+        // The text the -v/-y indexing pass preprocessed the file to (run
+        // include dirs, and the macros the design and the library files
+        // read before it left, §22.5.1), so the appended text has its
+        // includes inlined and macros expanded. Raw bytes broke the
+        // standalone re-compile the moment merged.sv left the original
+        // directory: the library's relative include paths no longer
+        // resolved and its macros came out undefined.
         let (text, how) = match xezim::preprocess_adopted_lib(path) {
             Some(t) => (t, "preprocessed"),
             None => match std::fs::read(path) {
@@ -2033,6 +2069,8 @@ fn append_adopted_libs_to_merged(
             how,
             mods.join(", ")
         ));
+        // Each adopted library starts its own directive context (§22.2).
+        extra.push_str("`default_nettype wire\n");
         extra.push_str(&text);
         if !extra.ends_with('\n') {
             extra.push('\n');
@@ -2314,6 +2352,7 @@ fn run_main() -> i32 {
     let mut lib_files: Vec<String> = Vec::new();
     let mut lib_exts: Option<Vec<String>> = None;
     let mut primitive_verbose = false;
+    let mut lib_macro_carry = xezim::LibraryMacroCarry::None;
     let mut nospecify = false;
     let mut log_file: Option<String> = None;
     let mut log_tee = false;
@@ -2560,6 +2599,7 @@ fn run_main() -> i32 {
                         &mut lib_exts,
                         &mut nospecify,
                         &mut primitive_verbose,
+                        &mut lib_macro_carry,
                         &mut module_timescale_args,
                         &mut compat,
                         incdir_rel,
@@ -2585,6 +2625,7 @@ fn run_main() -> i32 {
                     &mut lib_exts,
                     &mut nospecify,
                     &mut primitive_verbose,
+                    &mut lib_macro_carry,
                     &mut module_timescale_args,
                     &mut compat,
                     false,
@@ -2731,6 +2772,7 @@ fn run_main() -> i32 {
             "--primitive-verbose" => {
                 primitive_verbose = true;
             }
+            _ if raise_lib_macro_carry(arg, &mut lib_macro_carry) => {}
             // Suppress §6.10 implicit 1-bit net warnings (gate-level designs
             // with unresolved vendor cells can emit thousands).
             "-xenowarn" => {
@@ -3568,6 +3610,21 @@ fn run_main() -> i32 {
         _ => {}
     }
 
+    // C/C++ DPI sources, object files, archives and shared libraries named
+    // among the design files, on the command line or in a `-f` list, are not
+    // HDL: they are built into (or are) DPI libraries and loaded as
+    // `--dpi-lib` is (src/dpi_sources.rs).
+    let foreign = xezim::dpi_sources::ForeignInputs::take_from(&mut source_files);
+    // A compiled artifact holds the elaborated design only, as it holds no
+    // `--dpi-lib` library: the run that loads it must name the files again.
+    if mode == Mode::Compile && _output_file.is_some() && !foreign.is_empty() {
+        eprintln!(
+            "[xezim][warning] the compiled artifact does not include the DPI C/C++ file(s) {}; \
+             name them again when running it",
+            foreign.files().collect::<Vec<_>>().join(", ")
+        );
+    }
+
     // `--dump-files-list`: the fully resolved compilation file set, after every
     // `-f` args file has been expanded. Printed BEFORE the files are read so
     // the list still appears when a file is missing or fails to parse — that
@@ -3582,6 +3639,12 @@ fn run_main() -> i32 {
                 sf,
                 if exists { "" } else { "   [NOT FOUND]" }
             );
+        }
+        if !foreign.is_empty() {
+            println!("--- DPI C/C++ file(s): {} ---", foreign.files().count());
+            for f in foreign.files() {
+                println!("  {}", f);
+            }
         }
         if !lib_files.is_empty() {
             println!("--- -v library file(s): {} ---", lib_files.len());
@@ -3696,6 +3759,7 @@ suppressed but the explicit SDF annotation still applies."
             lib_dirs: lib_dirs.clone(),
             lib_exts: lib_exts.clone(),
             primitive_verbose,
+            macro_carry: lib_macro_carry,
         });
     }
 
@@ -3715,6 +3779,37 @@ suppressed but the explicit SDF annotation still applies."
     // every simulation log identifies the exact binary that produced it.
     if mode == Mode::Simulate {
         print_simulation_banner();
+    }
+
+    // The DPI C/C++ sources: compiled and linked into one cached library,
+    // loaded after the `--dpi-lib` libraries, with the shared libraries
+    // named among the files. Only a simulation loads DPI code.
+    if mode == Mode::Simulate && !foreign.is_empty() {
+        let built = if foreign.needs_build() {
+            xezim::dpi_sources::default_cache_dir().and_then(|cache| {
+                xezim::dpi_sources::build_library(
+                    &foreign,
+                    &compat.dpi_cflags,
+                    &compat.dpi_ldflags,
+                    &cache,
+                )
+            })
+        } else {
+            Ok(None)
+        };
+        match built {
+            Ok(lib) => dpi_libs.extend(lib.map(|p| p.to_string_lossy().into_owned())),
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        dpi_libs.extend(
+            foreign
+                .shared_libraries
+                .iter()
+                .map(|p| xezim::dpi_sources::loadable_path(p)),
+        );
     }
 
     if design_cache_enabled && mode == Mode::Simulate {
@@ -4167,6 +4262,7 @@ suppressed but the explicit SDF annotation still applies."
             let mut parser = sv_parser::parse::Parser::new(tokens);
             let source_ast = parser.parse_source_text();
             let diags = parser.diagnostics().to_vec();
+            drop(parser);
             report_parse_diagnostics(&diags, source, line_maps[fi].as_ref(), label);
             total_desc += source_ast.descriptions.len();
             total_err += diags
@@ -4197,75 +4293,56 @@ suppressed but the explicit SDF annotation still applies."
     }
 
     if mode == Mode::Compile {
-        let mut total_desc = 0;
-        let mut total_err = 0;
-        let mut total_warn = 0;
-
-        for (fi, (label, source)) in file_labels
-            .iter()
-            .zip(preprocessed_sources.iter())
-            .enumerate()
-        {
-            xezim::progress_status(&format!(
-                "[{}] parsing {}/{}: {}",
-                if mode == Mode::Parse {
-                    "parse"
-                } else {
-                    "compile"
-                },
-                fi + 1,
-                file_labels.len(),
-                label.rsplit('/').next().unwrap_or(label)
-            ));
-            let tokens = xezim::lexer::Lexer::new(source).tokenize();
-            let mut parser = sv_parser::parse::Parser::new(tokens);
-            let source_ast = parser.parse_source_text();
-            let diags = parser.diagnostics().to_vec();
-            report_parse_diagnostics(&diags, source, line_maps[fi].as_ref(), label);
-            total_desc += source_ast.descriptions.len();
-            total_err += diags
-                .iter()
-                .filter(|d| d.severity == xezim::diagnostics::Severity::Error)
-                .count();
-            total_warn += diags
-                .iter()
-                .filter(|d| d.severity == xezim::diagnostics::Severity::Warning)
-                .count();
-        }
-        xezim::progress_clear();
-        println!(
-            "Parsed {} file(s): {} descriptions, {} errors, {} warnings",
-            preprocessed_sources.len(),
-            total_desc,
-            total_err,
-            total_warn
-        );
-        if total_err > 0 {
-            std::process::exit(1);
-        }
-
         // §9.4.5 intra-assignment delay canonicalization — keep the compiled
         // artifact consistent with the simulate path (see xezim::intra_delay):
-        // rewrite the PREPROCESSED texts too, so a delay spliced in by
+        // rewrite in-place without cloning unchanged files, and reuse the
+        // front-end preprocessing pass when no raw source changed instead of
+        // holding duplicate preprocessed copies or parsing every file twice
+        // (#721).
+        let mut any_src_changed = false;
+        for s in sources.iter_mut() {
+            if let std::borrow::Cow::Owned(rewritten) =
+                xezim::intra_delay::rewrite_intra_assignment_delays_cow(s)
+            {
+                *s = rewritten;
+                any_src_changed = true;
+            }
+        }
+        let mut pre = if !any_src_changed && dump_merged_sv.is_none() {
+            pp_state.texts = std::mem::take(&mut preprocessed_sources);
+            pp_state.line_maps = std::mem::take(&mut line_maps);
+            pp_state
+        } else {
+            if dump_merged_sv.is_none() {
+                preprocessed_sources.clear();
+                preprocessed_sources.shrink_to_fit();
+            }
+            line_maps.clear();
+            line_maps.shrink_to_fit();
+            xezim_core::preprocess_design(&sources, &source_files, &include_dirs, &defines)
+        };
+        // Rewrite the PREPROCESSED texts too, so a delay spliced in by
         // `include or a macro is a timing control here as well (#567).
-        let sources: Vec<String> = sources
-            .iter()
-            .map(|s| xezim::intra_delay::rewrite_intra_assignment_delays(s))
-            .collect();
-        let mut pre = xezim_core::preprocess_design(&sources, &source_files, &include_dirs, &defines);
         for t in pre.texts.iter_mut() {
-            let rewritten = xezim::intra_delay::rewrite_intra_assignment_delays(t);
-            if rewritten != *t {
+            if let std::borrow::Cow::Owned(rewritten) =
+                xezim::intra_delay::rewrite_intra_assignment_delays_cow(t)
+            {
                 *t = rewritten;
             }
         }
-        match xezim_core::parse_and_elaborate_multi_preprocessed(
-            &sources,
+        // Drop the raw source buffers before parsing and elaboration — `pre`
+        // already holds the preprocessed texts, line maps, and raw line counts
+        // (#721).
+        drop(sources);
+        // A saved image can be loaded later with a VPI or DPI library (§38.34).
+        xezim_core::elaborate::set_vpi_net_drivers(
+            _output_file.is_some() || !vpi_libs.is_empty() || !dpi_libs.is_empty(),
+        );
+        match xezim_core::parse_and_elaborate_preprocessed_owned(
+            pre,
             top_module.as_deref(),
             &include_dirs,
-            &source_files,
             &defines,
-            Some(pre),
         ) {
             Ok((_defs, mut elab)) => {
                 // Second-pass `should_fail` lint (additive — does not alter the
@@ -4298,17 +4375,27 @@ suppressed but the explicit SDF annotation still applies."
                     print_design_summary(&_defs, &elab);
                     print_resource_usage(compile_wall_start);
                 }
+                if std::env::var_os("XEZIM_MEM_CENSUS").is_some() {
+                    xezim::print_elab_census(&elab);
+                }
                 emit_run_stats(report_mode, compile_wall_start, None);
                 // §6.21: keep compiled artifacts consistent with the simulate
                 // path — re-issue static initializers that call simulation-time
                 // system functions as time-0 assignments (issue #26).
                 xezim::defer_static_syscall_inits(&_defs, &mut elab);
                 if let Some(ref out) = _output_file {
-                    // The serialized artifact format flattens always_blocks /
-                    // initial_blocks / continuous_assigns; pending_* are
-                    // `#[serde(skip)]` and would be silently dropped.
-                    // Materialize before serialize so the artifact is complete.
-                    elab.materialize_pending();
+                    // Release the parsed AST, scope trees, and skipped
+                    // preprocessed texts/line maps before streaming the
+                    // elaborated module into the artifact (#721).
+                    drop(_defs);
+                    preprocessed_sources.clear();
+                    preprocessed_sources.shrink_to_fit();
+                    elab.source_texts.clear();
+                    elab.source_texts.shrink_to_fit();
+                    elab.source_line_maps.clear();
+                    elab.source_line_maps.shrink_to_fit();
+                    xezim_core::scope_tree::clear();
+                    xezim_core::release_free_memory();
                     match xezim::write_compiled(&elab, out) {
                         Ok(()) => println!("Wrote compiled artifact to {}", out),
                         Err(e) => {
@@ -4457,11 +4544,17 @@ suppressed but the explicit SDF annotation still applies."
 }
 
 /// §20.10: translate end-of-run severity state into a process exit status.
-/// `$fatal` must never exit 0 — its finish_number is a diagnostics level, not
+/// A run that a signal stopped exits 128 + the signal number. `$fatal` must
+/// never exit 0 — its finish_number is a diagnostics level, not
 /// a success code, so any `$fatal` fails the run. `$error` only fails when the
 /// user opts in with `--error-exit` (matching the "promote errors" switch other
 /// simulators provide), so existing flows that tolerate errors keep working.
 fn exit_status_for_severities(sim: &xezim::compiler::Simulator, error_exit: bool) -> i32 {
+    // A run that SIGINT or SIGTERM stopped exits 128 + the signal (130,
+    // 143), after the dumps are finalized: it did not run to its end.
+    if let Some(code) = xezim::compiler::interrupted_exit_status() {
+        return code;
+    }
     if sim.saw_fatal {
         return 1;
     }

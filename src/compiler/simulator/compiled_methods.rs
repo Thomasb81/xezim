@@ -758,9 +758,9 @@ impl Simulator {
                 }
             }
             SK::Case { items, .. } => out.extend(items.iter().map(|it| &it.stmt)),
+            SK::ForeachTail(ft) => out.push(&ft.body),
             SK::For { body, .. }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
             | SK::Repeat { body, .. }
@@ -789,7 +789,7 @@ impl Simulator {
             match &st.kind {
                 SK::For { .. }
                 | SK::Foreach { .. }
-                | SK::ForeachTail { .. }
+                | SK::ForeachTail(_)
                 | SK::While { .. }
                 | SK::DoWhile { .. }
                 | SK::Repeat { .. }
@@ -844,9 +844,9 @@ impl Simulator {
                         walk(&it.stmt, sim, out);
                     }
                 }
+                SK::ForeachTail(ft) => walk(&ft.body, sim, out),
                 SK::For { body, .. }
                 | SK::Foreach { body, .. }
-                | SK::ForeachTail { body, .. }
                 | SK::While { body, .. }
                 | SK::DoWhile { body, .. }
                 | SK::Repeat { body, .. }
@@ -909,9 +909,9 @@ impl Simulator {
                     Self::walk_type_param_locals(&it.stmt, cd, out);
                 }
             }
+            SK::ForeachTail(ft) => Self::walk_type_param_locals(&ft.body, cd, out),
             SK::For { body, .. }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
             | SK::Repeat { body, .. }
@@ -1656,7 +1656,7 @@ impl Simulator {
     pub(super) fn free_call_pkg(
         &mut self,
         call_name: &str,
-        decl_name: &str,
+        fd: &crate::ast::decl::FunctionDeclaration,
     ) -> Option<std::rc::Rc<str>> {
         if let Some(p) = self.free_call_pkgs.get(call_name) {
             return p.clone();
@@ -1664,10 +1664,8 @@ impl Simulator {
         let p: Option<std::rc::Rc<str>> = match call_name.rsplit_once("::") {
             Some((pkg, _)) => Some(std::rc::Rc::from(pkg)),
             None => self
-                .module
-                .func_decl_scope
-                .get(decl_name)
-                .map(|p| std::rc::Rc::from(p.as_str())),
+                .subroutine_decl_scope(&fd.name.name.name, fd.span, false)
+                .map(std::rc::Rc::from),
         };
         self.free_call_pkgs.insert(call_name.to_string(), p.clone());
         p
@@ -2072,7 +2070,11 @@ impl Simulator {
                 // Collection return: the VALUE leaves via the side channel;
                 // the result register is never consumed by the caller.
                 (0u32, false)
-            } else if let Some(pair) = self.scalar_formal_integral(&_f.return_type) {
+            } else if let Some(pair) = self.scalar_integral_in(
+                &_f.return_type,
+                self.method_typedef_types(),
+                self.method_typedef_widths(),
+            ) {
                 pair
             } else if let Some(pair) = self.enum_type_info(&_f.return_type) {
                 // Step 6: an enum RETURN is integral — width of the enum's base
@@ -2256,11 +2258,17 @@ impl Simulator {
                 resolve_type_width(
                     &pre.return_type,
                     Some(&self.module.parameters),
-                    Some(&self.module.typedefs),
+                    Some(self.method_typedef_widths()),
                 )
             } else {
-                let scope = self.instance_param_scope(handle);
-                resolve_type_width(&pre.return_type, Some(&scope), Some(&self.module.typedefs))
+                let values: HashMap<String, Value> =
+                    self.instance_value_params(handle).into_iter().collect();
+                let scope = self.instance_param_env(&values);
+                super::elaborate::resolve_type_width_env(
+                    &pre.return_type,
+                    Some(&scope),
+                    Some(self.method_typedef_widths()),
+                )
             };
             if w > 0 { w } else { pre.static_result_width }
         } else {
@@ -2394,7 +2402,7 @@ impl Simulator {
                         for (vname, tp_name) in tp_locals {
                             let span = crate::ast::Span::dummy();
                             let dt = crate::ast::types::DataType::TypeReference {
-                                name: crate::ast::types::TypeName {
+                                name: Box::new(crate::ast::types::TypeName {
                                     scopes: Vec::new(),
                                     name: crate::ast::Identifier {
                                         name: tp_name.clone(),
@@ -2402,7 +2410,7 @@ impl Simulator {
                                     },
                                     span,
                                     bound: Default::default(),
-                                },
+                                }),
                                 dimensions: Vec::new(),
                                 type_args: Vec::new(),
                                 span,
@@ -2707,7 +2715,7 @@ impl Simulator {
                                 .or_else(|| cd.static_assoc_key_types.get(member))
                             {
                                 let dt = crate::ast::types::DataType::TypeReference {
-                                    name: crate::ast::types::TypeName {
+                                    name: Box::new(crate::ast::types::TypeName {
                                         scopes: Vec::new(),
                                         name: crate::ast::Identifier {
                                             name: kt.clone(),
@@ -2715,7 +2723,7 @@ impl Simulator {
                                         },
                                         span: crate::ast::Span::dummy(),
                                         bound: Default::default(),
-                                    },
+                                    }),
                                     dimensions: Vec::new(),
                                     type_args: Vec::new(),
                                     span: crate::ast::Span::dummy(),
@@ -2924,6 +2932,10 @@ impl Simulator {
                         let strings = self.class_string_coll_member_names(class);
                         let packed = self.class_coll_elem_packed_dims(class);
                         let mut colls = super::bytecode::ClassColls::default();
+                        colls.row_members = owners.iter()
+                            .filter(|(name, (_, cd))| cd.prop_coll_shapes.contains_key(name.as_str()))
+                            .map(|(name, _)| name.clone())
+                            .collect();
                         colls.members = self
                             .class_coll_member_names(class)
                             .into_iter()
@@ -3257,7 +3269,7 @@ impl Simulator {
                             local_typedef_types.entry(name.clone()).or_insert_with(|| {
                                 let span = crate::ast::Span::dummy();
                                 DataType::TypeReference {
-                                    name: crate::ast::types::TypeName {
+                                    name: Box::new(crate::ast::types::TypeName {
                                         scopes: vec![crate::ast::types::TypeScope {
                                             name: crate::ast::Identifier {
                                                 name: cn.clone(),
@@ -3271,7 +3283,7 @@ impl Simulator {
                                         },
                                         span,
                                         bound: Default::default(),
-                                    },
+                                    }),
                                     dimensions: vec![],
                                     type_args: vec![],
                                     span,
@@ -3299,6 +3311,12 @@ impl Simulator {
                         &self.module.queue_vars,
                     );
                     compiler.method_enum_constants = method_enum_constants;
+                    compiler.method_pkg = cname
+                        .strip_prefix("__free_fn__")
+                        .filter(|p| !p.is_empty())
+                        .or_else(|| self.module.class_decl_pkg.get(cname).map(String::as_str))
+                        .map(|p| (p.to_string(), &self.module.parameters));
+                    compiler.method_pkg_imports = Some(&self.module.def_pkg_imports);
                     compiler.class_scoped_enums = Some(match &self.class_scoped_enum_cache {
                         Some(rc) => rc.clone(),
                         None => {
@@ -3366,6 +3384,11 @@ impl Simulator {
                         }
                     }
                     compiler.set_dpi_import_fds(dpi_fds);
+                    compiler.set_deferred_callables(
+                        &self.module.deferred_function_bodies,
+                        &self.module.deferred_task_bodies,
+                        &self.module.packages,
+                    );
                     if method_trace_enabled() {
                         compiler.scope_hint = Some(format!("{}.{}", cname, method_name));
                     }
@@ -3463,6 +3486,7 @@ impl Simulator {
                             | I::StmtFallback(..)
                             | I::EvalExprFallback(..)
                             | I::LoadDynElem(..)
+                            | I::QueuePop(..)
                     )
                 };
                 let reentrant_static =
@@ -3669,7 +3693,7 @@ impl Simulator {
             if self.module.classes.contains_key(&cn) {
                 let rn = pre.fn_ret_name.clone();
                 self.record_local_class_type(&rn, &cn);
-                self.var_class_types.insert(rn, cn);
+                class_metadata!(self.var_class_types, insert(rn, cn));
             }
         }
         let _prev_comp = if SAMPLER_READY.load(Ordering::Relaxed) {
@@ -3800,7 +3824,7 @@ impl Simulator {
         if result.is_real && !pre.is_class_result && !pre.is_void_result {
             result = Self::compiled_ret_from_real(&result, result_width);
         }
-        if result_width > 0 && result.width != result_width {
+        if result_width > 0 && (result.width != result_width || result.is_fill) {
             result = result.resize_for_assign(result_width);
         }
         if !pre.is_class_result && !pre.is_void_result && !result.is_real {
@@ -3880,7 +3904,7 @@ impl Simulator {
                     continue;
                 }
                 let copy_in = matches!(port.direction, PortDirection::Ref | PortDirection::Inout);
-                let real = matches!(port.data_type, crate::ast::types::DataType::Real { .. });
+                let real = self.dt_is_real(&port.data_type);
                 if !copy_in || real || !scalar.contains(&i) {
                     never(self);
                     return None;
@@ -3962,13 +3986,15 @@ impl Simulator {
         // the declared width and stamp; other packed formals keep width.
         use crate::ast::types::DataType as DT;
         let mut coerce: Vec<(Box<str>, u32, Option<bool>)> = Vec::with_capacity(f.ports.len());
-        for port in f.ports.iter() {
+        for (i, port) in f.ports.iter().enumerate() {
             let dt = &port.data_type;
             let c = if self.typeref_names_class(dt) || Self::is_string_data_type(dt) {
                 (0, None)
             } else if matches!(dt, DT::TypeReference { .. }) {
                 if let Some((pw, signed)) = self.scalar_formal_integral(dt) {
-                    (pw, Some(signed))
+                    // `scalar_formal_integral` sizes a class typedef from module
+                    // scope; the plan's width is this specialization's.
+                    (pre.formal_widths.get(i).copied().unwrap_or(pw), Some(signed))
                 } else if self.type_is_signed_concrete(dt) {
                     (0, Some(true))
                 } else {
@@ -4001,7 +4027,7 @@ impl Simulator {
                 Some(&self.module.typedefs),
             )
             .max(1);
-            if super::elaborate::is_type_real(&pre.return_type) {
+            if self.dt_is_real(&pre.return_type) {
                 Value::from_f64(0.0)
             } else if super::elaborate::is_type_two_state(&pre.return_type) {
                 Value::zero(rw)
@@ -4137,10 +4163,10 @@ impl Simulator {
         // width resolution is fully deterministic. Mirror it so the block
         // cache key matches.
         let result_width = if pre.param_able_result {
-            let scope = self.instance_param_scope(0);
+            // Handle 0 binds no class parameters: the design table alone.
             let w = super::elaborate::resolve_type_width(
                 &pre.return_type,
-                Some(&scope),
+                Some(&self.module.parameters),
                 Some(&self.module.typedefs),
             );
             if w > 0 { w } else { pre.static_result_width }
@@ -4226,7 +4252,7 @@ impl Simulator {
                 Some(&self.module.typedefs),
             )
             .max(1);
-            if super::elaborate::is_type_real(&pre.return_type) {
+            if self.dt_is_real(&pre.return_type) {
                 Value::from_f64(0.0)
             } else if super::elaborate::is_type_two_state(&pre.return_type) {
                 Value::zero(rw)
@@ -4900,7 +4926,7 @@ impl Simulator {
         }
         self.push_local_frame(locals);
         self.method_local_base.push(self.local_stack.len() - 1);
-        self.local_iface_aliases.push(HashMap::default());
+        self.local_iface_aliases.push(None);
         let saved_m_scope = std::mem::take(&mut self.m_scope_stack);
         let saved_break = self.break_flag;
         let saved_continue = self.continue_flag;
@@ -5606,8 +5632,11 @@ impl Simulator {
         if let Some(t) = self.class_prop_type_named(type_name, member) {
             return Some(t);
         }
-        if let Some(dt) = self.module.typedef_types.get(type_name).cloned() {
-            let resolved = Self::resolve_type_ref(&dt, &self.module.typedef_types);
+        // Read the typedef in place: a register-block struct has hundreds
+        // of members, and this runs for every dotted name the interpreter
+        // reads or writes (`dotted_name_declared_class`).
+        if let Some(dt) = self.module.typedef_types.get(type_name) {
+            let resolved = Self::resolve_type_ref_borrowed(dt, &self.module.typedef_types);
             if let DataType::Struct(su) = resolved {
                 for m in &su.members {
                     for d in &m.declarators {
@@ -5616,7 +5645,7 @@ impl Simulator {
                                 return Some(name.name.name.clone());
                             }
                             if let DataType::TypeReference { name, .. } =
-                                self.resolve_dt(&m.data_type)
+                                self.resolve_dt_ref(&m.data_type)
                             {
                                 return Some(name.name.name.clone());
                             }
@@ -5634,17 +5663,17 @@ impl Simulator {
             if let Some((_, cd)) = owners.get(prop) {
                 if let Some(sig) = cd.properties.get(prop) {
                     if let Some(t) = &sig.type_name {
-                        if self.module.classes.contains_key(t)
-                            || self.module.enum_members.contains_key(t)
+                        if self.module.classes.contains_key(t.as_str())
+                            || self.module.enum_members.contains_key(t.as_str())
                             // A covergroup-typed property (the implicit
                             // variable a class-body covergroup declares).
-                            || self.module.covergroups.contains_key(t)
+                            || self.module.covergroups.contains_key(t.as_str())
                             // §6.20.3: a TYPE-parameter name passes through —
                             // the caller resolves it to the bound concrete
                             // type via the instance's type_bindings.
                             || cd.type_param_names.iter().any(|p| p == t)
                         {
-                            return Some(t.clone());
+                            return Some(t.to_string());
                         }
                         // A class-local typedef (e.g. `this_type` =
                         // `Self#(T)`): resolve it to the concrete class so a
@@ -5657,7 +5686,7 @@ impl Simulator {
                         let tn = crate::ast::types::TypeName {
                             scopes: Vec::new(),
                             name: crate::ast::Identifier {
-                                name: t.clone(),
+                                name: t.to_string(),
                                 span: crate::ast::Span::dummy(),
                             },
                             span: crate::ast::Span::dummy(),

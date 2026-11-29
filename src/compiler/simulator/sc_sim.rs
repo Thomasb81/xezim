@@ -165,7 +165,7 @@ impl Simulator {
     fn sc_build_net_of(&self, scnames: &std::collections::HashSet<String>) -> std::collections::HashMap<String, String> {
         let mut net_of: std::collections::HashMap<String, String> = Default::default();
         for (key, actual) in &self.module.port_aliases {
-            net_of.insert(key.clone(), actual.clone());
+            net_of.insert(key.clone(), actual.to_string());
         }
         for port in &self.module.input_port_actuals {
             if let Some(a) = Self::sc_flat_path(port.actual()) {
@@ -173,7 +173,19 @@ impl Simulator {
             }
         }
         for ca in &self.module.continuous_assigns {
-            if let (Some(lhs), Some(rhs)) = (Self::sc_flat_path(&ca.lhs), Self::sc_flat_path(&ca.rhs)) {
+            let pair = match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, rhs, .. } => {
+                    if !lhs.contains('[') && !rhs.contains('[') {
+                        (Some(lhs.to_string()), Some(rhs.to_string()))
+                    } else {
+                        (None, None)
+                    }
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    (Self::sc_flat_path(&f.lhs), Self::sc_flat_path(&f.rhs))
+                }
+            };
+            if let (Some(lhs), Some(rhs)) = pair {
                 if let Some(idx) = lhs.rfind('.') {
                     let por = &lhs[idx + 1..];
                     if scnames.contains(por) && !por.contains('.') {
@@ -236,9 +248,9 @@ impl Simulator {
         for inst in &self.module.instances {
             if sc_set.contains(inst.def_name.as_str())
                 && !sc_module_ports_in(&inst.def_name, &opts.sources, &opts.include_dirs).is_empty()
-                && seen.insert(inst.path.clone())
+                && seen.insert(inst.path.to_string())
             {
-                out.push((inst.path.clone(), inst.def_name.clone()));
+                out.push((inst.path.to_string(), inst.def_name.to_string()));
             }
         }
         if !out.is_empty() {

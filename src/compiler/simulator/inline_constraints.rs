@@ -12,6 +12,7 @@ pub(super) enum DistItem {
     One(Value),
     /// lo, hi, width
     Span(i64, i64, u32),
+    RealSpan(f64, f64),
 }
 
 /// A fully resolved `dist`: its items with masses, the mass vector, and the
@@ -25,25 +26,50 @@ pub(super) struct ResolvedDist {
 }
 
 impl Simulator {
+    pub(super) fn real_span_bounds(lo: &Value, hi: &Value) -> Option<(f64, f64)> {
+        if lo.has_xz() || hi.has_xz() {
+            return None;
+        }
+        let (lo, hi) = (lo.to_f64(), hi.to_f64());
+        (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+    }
+
+    pub(super) fn draw_real_span(&mut self, lo: f64, hi: f64) -> Value {
+        use rand::Rng;
+        if lo == hi {
+            return Value::from_f64(lo);
+        }
+        // The difference can overflow for finite endpoints of opposite sign.
+        let u = self.cur_rng().r#gen::<f64>();
+        Value::from_f64((lo * (1.0 - u) + hi * u).clamp(lo, hi))
+    }
+
     pub(super) fn randomize_check_items(
         &mut self,
         handle: usize,
         inline: &[crate::ast::decl::ConstraintItem],
     ) -> Value {
         let cons = self.active_constraints(handle);
-        for con in &cons {
-            for item in &con.items {
-                // Constructs the checker has no view of (foreach/solve/unique)
-                // are skipped rather than reported as violations.
-                if Self::constraint_unmodeled(item) {
-                    continue;
-                }
-                if !self.check_constraint_item(handle, item) {
-                    return Value::zero(32);
-                }
-            }
-        }
-        for item in inline {
+        // §18.11.1: `randomize(null)` checks every constraint. The checker
+        // has no view of a loop, so a `foreach` over an array of fixed shape
+        // is checked iteration by iteration; one over a collection is still
+        // skipped below.
+        let mut items: Vec<crate::ast::decl::ConstraintItem> = cons
+            .iter()
+            .flat_map(|c| c.items.iter().cloned())
+            .chain(inline.iter().cloned())
+            .collect();
+        let class = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_ref())
+            .map(|o| o.class_name.clone());
+        self.class_context_stack.push(class);
+        self.expand_fixed_foreach_items(&mut items, true);
+        self.class_context_stack.pop();
+        for item in &items {
+            // Constructs the checker has no view of (foreach/solve/unique)
+            // are skipped rather than reported as violations.
             if Self::constraint_unmodeled(item) {
                 continue;
             }
@@ -88,12 +114,12 @@ impl Simulator {
                 (vec![d], ew)
             } else if let Some(&(r0, r1, ew)) = self.module.arrays_2d.get(name) {
                 match self.module.unpacked_decl_dims.get(name) {
-                    Some(d) if d.len() == 2 => (d.clone(), ew),
+                    Some(d) if d.len() == 2 => (d.to_vec(), ew),
                     _ => (vec![r0, r1], ew),
                 }
             } else if let Some((shape, ew)) = self.module.arrays_nd.get(name) {
                 match self.module.unpacked_decl_dims.get(name) {
-                    Some(d) if d.len() == shape.len() => (d.clone(), *ew),
+                    Some(d) if d.len() == shape.len() => (d.to_vec(), *ew),
                     _ => (shape.clone(), *ew),
                 }
             } else {
@@ -119,6 +145,182 @@ impl Simulator {
             .first()
             .map(|f| ew_of(self, f, ew))
             .unwrap_or(ew.max(1));
+        Some((names, ew))
+    }
+
+    /// True when a stream operand is a `with [range]` / slice sub-range
+    /// (`Index` or `RangeSelect`) — the form the LHS unpack handles element by
+    /// element, leaving the rest of the array unmodified. A bare whole
+    /// collection (`Ident`/`MemberAccess`) is false: it streams whole via the
+    /// `assign_value` fast path on the LHS and via `stream_elem_order` on the
+    /// pack side.
+    pub(super) fn stream_operand_has_range(e: &Expression) -> bool {
+        let inner = match &e.kind {
+            ExprKind::Paren(i) => i.as_ref(),
+            _ => e,
+        };
+        matches!(
+            inner.kind,
+            ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+        )
+    }
+
+    /// §11.4.14: the element names (in stream order) of a stream operand
+    /// that is a one-dimensional unpacked collection — a bare `arr`, or a
+    /// `with [range]` / slice sub-range `arr[lo:hi]` / `arr[lo+:w]` /
+    /// `arr[lo-:w]` / single `arr[i]` — together with each element's width.
+    /// The with-range bounds are evaluated here, when the operand is
+    /// streamed (§11.4.14.4: "the expression is evaluated immediately before
+    /// its corresponding array is streamed"); `unpack` selects the unpack
+    /// rules of `stream_ranged_elem_names`. `None` when `p` is not such a
+    /// collection operand (the caller streams the expression as a value
+    /// instead).
+    pub(super) fn stream_operand_elems(
+        &mut self,
+        p: &Expression,
+        unpack: bool,
+    ) -> Option<(Vec<String>, u32)> {
+        use crate::ast::expr::RangeKind;
+        let inner = match &p.kind {
+            ExprKind::Paren(i) => i.as_ref(),
+            _ => p,
+        };
+        // (base expression, resolved [lo,hi] inclusive, single-index [i]).
+        enum Sel<'a> {
+            All,
+            Single(&'a Expression),
+            Range {
+                kind: RangeKind,
+                left: &'a Expression,
+                right: &'a Expression,
+            },
+        }
+        let (base_expr, sel) = match &inner.kind {
+            ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => (inner, Sel::All),
+            ExprKind::Index { expr, index } => (expr.as_ref(), Sel::Single(index)),
+            ExprKind::RangeSelect {
+                expr,
+                kind,
+                left,
+                right,
+            } => (
+                expr.as_ref(),
+                Sel::Range {
+                    kind: *kind,
+                    left,
+                    right,
+                },
+            ),
+            _ => return None,
+        };
+        let name = self
+            .array_operand_name(base_expr)
+            // `array_operand_name` recognizes 1-D arrays/queues and class
+            // members but not 2-D/ND unpacked arrays; fall back to the bare
+            // resolved name so those stream whole too (the old pack logic's
+            // `ExprKind::Ident` fallback). `stream_elem_order` returns None
+            // for anything that is not an unpacked collection, so a
+            // non-collection fallback name just yields None.
+            .or_else(|| match &base_expr.kind {
+                ExprKind::Ident(h) if !self.ident_shadowed_by_non_collection(h) => {
+                    Some(self.resolve_hier_name(h).to_string())
+                }
+                _ => None,
+            })?;
+        match sel {
+            // Bare whole collection: stream every element (needed by the
+            // pack side; the LHS side routes whole arrays through the single
+            // `assign_value` fast path instead of this).
+            Sel::All => self.stream_elem_order(&name),
+            Sel::Single(idx) => {
+                let i = self.eval_expr(idx).to_i64()?;
+                self.stream_ranged_elem_names(&name, i, i, unpack)
+            }
+            Sel::Range { kind, left, right } => {
+                let l = self.eval_expr(left).to_i64()?;
+                let r = self.eval_expr(right).to_i64()?;
+                // IndexedUp/Down widths are values (counts), not indices, so
+                // a negative width is invalid.
+                if r < 0 && matches!(kind, RangeKind::IndexedUp | RangeKind::IndexedDown) {
+                    return None;
+                }
+                let (lo, hi) = match kind {
+                    RangeKind::Constant => (l.min(r), l.max(r)),
+                    RangeKind::IndexedUp => (l, l + r - 1),
+                    RangeKind::IndexedDown => (l - r + 1, l),
+                };
+                self.stream_ranged_elem_names(&name, lo, hi, unpack)
+            }
+        }
+    }
+
+    /// Element names (and element width) of a ONE-DIMENSIONAL unpacked
+    /// collection (`name`) restricted to the declared-index range `[lo, hi]`,
+    /// in the base array's stream order (§11.4.14.4 with-clause / slice).
+    /// Builds ONLY the selected names — a small `with [range]` / slice over a
+    /// huge array allocates just the chosen element-name strings, not a full
+    /// copy of the array's entire element list. The §11.4.14.4 `with` clause
+    /// applies to one-dimensional unpacked arrays, so a multi-dimensional
+    /// collection (or a non-collection `name`) returns `None` here.
+    ///
+    /// §11.4.14.4: packing a range that reaches past the array streams the
+    /// whole array and then nonexistent entries (the caller reads a missing
+    /// element as its default). Unpacking resizes a dynamic array or queue
+    /// to accommodate the range, and writes only the part of the range that
+    /// lies within a fixed-size array.
+    fn stream_ranged_elem_names(
+        &mut self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+        unpack: bool,
+    ) -> Option<(Vec<String>, u32)> {
+        // Declared bounds and direction of the single dimension, in the same
+        // form `stream_elem_order` uses (declared left/right; a descending
+        // `[3:0]` decl stores (3,0) and streams high→low, left bound first).
+        let dynamic = self.module.dynamic_arrays.contains(name);
+        let (dl, dh, descending): (i64, i64, bool) = if dynamic {
+            (0, self.get_queue_size(name) as i64 - 1, false)
+        } else if let Some(&(alo, ahi, _)) = self.module.arrays.get(name) {
+            let (l0, r0) = match self.module.unpacked_decl_dims.get(name) {
+                Some(d) if d.len() == 1 => d[0],
+                _ if self.module.descending_arrays.contains(name) => (ahi, alo),
+                _ => (alo, ahi),
+            };
+            (l0.min(r0), l0.max(r0), l0 > r0)
+        } else {
+            // Not a 1-D fixed array or dynamic/queue collection.
+            return None;
+        };
+        let (lo, hi) = if dynamic {
+            // Dynamic indices start at 0; an unpack grows the array to the
+            // range's upper bound.
+            if unpack && hi > dh {
+                self.set_queue_size(name, (hi + 1) as u64);
+            }
+            (lo.max(0), hi)
+        } else if unpack {
+            (lo.max(dl), hi.min(dh))
+        } else {
+            (lo, hi)
+        };
+        let ew = self
+            .lookup_signal_width(&format!("{name}[0]"))
+            .or_else(|| self.module.arrays.get(name).map(|t| t.2))
+            .unwrap_or(8)
+            .max(1);
+        // Stream order for a descending decl runs high→low (left bound
+        // first), matching the whole-array traversal `stream_elem_order`.
+        if lo > hi {
+            // An empty selection streams nothing.
+            return Some((Vec::new(), ew));
+        }
+        let idx: Vec<i64> = if descending {
+            (lo..=hi).rev().collect()
+        } else {
+            (lo..=hi).collect()
+        };
+        let names: Vec<String> = idx.into_iter().map(|i| format!("{name}[{i}]")).collect();
         Some((names, ew))
     }
 
@@ -1579,18 +1781,18 @@ impl Simulator {
             }
         }
         for (base, (lo, hi), w) in new_outer {
-            self.module.arrays_2d.remove(&base);
-            self.module.arrays.insert(base, (lo, hi, w));
+            class_metadata!(self.module.arrays_2d, remove(&base));
+            class_metadata!(self.module.arrays, insert(base, (lo, hi, w)));
         }
         for (name, w, is_q) in new_dyn {
             if self.module.dynamic_arrays.contains(&name) {
                 continue;
             }
-            self.module.dynamic_arrays.insert(name.clone());
+            class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
             if is_q {
-                self.module.queue_vars.insert(name.clone());
+                class_metadata!(self.module.queue_vars, insert(name.clone()));
             }
-            self.module.arrays.insert(name.clone(), (0, 63, w));
+            class_metadata!(self.module.arrays, insert(name.clone(), (0, 63, w)));
             self.set_queue_size(&name, 0);
         }
         // Every other statically named dynamic member: one inside a NESTED
@@ -1889,14 +2091,14 @@ impl Simulator {
             ranges.to_vec()
         };
         for _ in 0..64 {
-            let (lo, hi) = full[self.rng.gen_range(0..full.len())];
+            let (lo, hi) = full[self.cur_rng().gen_range(0..full.len())];
             if hi < lo {
                 continue;
             }
             let v = if lo == hi {
                 lo
             } else {
-                self.rng.gen_range(lo..=hi)
+                self.cur_rng().gen_range(lo..=hi)
             };
             if !used.contains(&v) {
                 return Some(v);
@@ -3507,6 +3709,16 @@ impl Simulator {
         self.pick_dist_draw(key, &g)
     }
 
+    pub(super) fn pick_real_dist_value(
+        &mut self,
+        key: Option<(usize, String)>,
+        ranges: &[ConstraintRange],
+        weights: &[Option<crate::ast::decl::DistWeight>],
+    ) -> Option<Value> {
+        let geometry = self.resolve_dist_geometry_typed(ranges, weights, true)?;
+        self.pick_dist_draw(key, &geometry)
+    }
+
     /// Memoized twin of `pick_dist_value` for hot foreach fast paths where
     /// the scalar bounds/weights are loop-invariant. `item_ptr` identifies the
     /// constraint site; the resolved geometry is cached per solve (cleared at
@@ -3582,6 +3794,7 @@ impl Simulator {
                 };
                 Some(Value::from_u64(v as u64, bw))
             }
+            DistItem::RealSpan(lo, hi) => Some(self.draw_real_span(lo, hi)),
         }
     }
 
@@ -3593,6 +3806,15 @@ impl Simulator {
         &mut self,
         ranges: &[ConstraintRange],
         weights: &[Option<crate::ast::decl::DistWeight>],
+    ) -> Option<ResolvedDist> {
+        self.resolve_dist_geometry_typed(ranges, weights, false)
+    }
+
+    fn resolve_dist_geometry_typed(
+        &mut self,
+        ranges: &[ConstraintRange],
+        weights: &[Option<crate::ast::decl::DistWeight>],
+        real_target: bool,
     ) -> Option<ResolvedDist> {
         use crate::ast::decl::DistWeight;
         // Fixed-point scaler: keeps `Total(w)` masses exact for small w.
@@ -3608,12 +3830,28 @@ impl Simulator {
             };
             match r {
                 ConstraintRange::Value(e) => {
-                    let v = self.eval_expr(e);
+                    let mut v = self.eval_expr(e);
+                    if real_target {
+                        if v.has_xz() || !v.to_f64().is_finite() {
+                            continue;
+                        }
+                        v = Value::from_f64(v.to_f64());
+                    }
                     items.push((DistItem::One(v), w as u128 * SCALER));
                 }
                 ConstraintRange::Range { lo, hi } => {
                     let lov = self.eval_expr(lo);
                     let hiv = self.eval_expr(hi);
+                    // §18.5.3: a real span has one weight for the entire
+                    // range, and the draw retains its fractional endpoints.
+                    if real_target || lov.is_real || hiv.is_real {
+                        if matches!(w_kind, Some(DistWeight::Total(_)))
+                            && let Some((lo, hi)) = Self::real_span_bounds(&lov, &hiv)
+                        {
+                            items.push((DistItem::RealSpan(lo, hi), w as u128 * SCALER));
+                        }
+                        continue;
+                    }
                     // An item must be as wide as its bounds: `[64'h1_0000_0000 :
                     // 64'h1_0000_00FF]` truncated to 32 bits and produced 0.
                     let bw = lov.width.max(hiv.width).max(32);
@@ -3818,6 +4056,12 @@ impl Simulator {
                 ExprKind::Range(lo, hi) => {
                     let lov = self.eval_expr(lo);
                     let hiv = self.eval_expr(hi);
+                    if target.is_real {
+                        if let Some((lo, hi)) = Self::real_span_bounds(&lov, &hiv) {
+                            candidates.push(self.draw_real_span(lo, hi));
+                        }
+                        continue;
+                    }
                     let l = lov.to_i64().unwrap_or(0);
                     let h = hiv.to_i64().unwrap_or(l);
                     if h >= l {
@@ -3873,7 +4117,7 @@ impl Simulator {
         }
         if let Some(sig) = self.module.signals.get(vname) {
             if let Some(tn) = &sig.type_name {
-                return Some(tn.clone());
+                return Some(tn.to_string());
             }
         }
         if let Some(&id) = self.signal_name_to_id.get(vname) {
@@ -4067,8 +4311,8 @@ impl Simulator {
         let mut seen: std::collections::HashSet<String> =
             std::iter::once(self.module.name.clone()).collect();
         for inst in &self.module.instances {
-            if seen.insert(inst.def_name.clone()) {
-                defs.push(inst.def_name.clone());
+            if seen.insert(inst.def_name.to_string()) {
+                defs.push(inst.def_name.to_string());
             }
         }
         defs.sort();
@@ -4092,9 +4336,8 @@ impl Simulator {
         println!("======================================");
     }
 
-    /// Current simulation time in the current module's time unit, as
-    /// `$time`/`$realtime` require (§20.3). For a default 1 ns design this is
-    /// just the tick count.
+    /// Current simulation time in the current module's time unit for
+    /// `$realtime` (§20.3.3).
     pub(super) fn time_in_current_unit(&self) -> f64 {
         // Exponent-difference division keeps the result exact where it can
         // be: 1600 ticks(1ps) in a 1ns unit is 1600.0 / 1000.0 == literal
@@ -4106,6 +4349,28 @@ impl Simulator {
             self.time as f64 / 10f64.powi(diff)
         } else {
             self.time as f64 * 10f64.powi(-diff)
+        }
+    }
+
+    pub(super) fn rounded_time_in_current_unit(&self) -> u64 {
+        self.rounded_time_in_unit(self.current_timescale_exp().0)
+    }
+
+    /// Scale integral time reads without losing low tick bits (§20.3.1–§20.3.2).
+    pub(super) fn rounded_time_in_unit(&self, unit_exp: i32) -> u64 {
+        let diff = unit_exp.saturating_sub(Self::secs_to_exp(self.tick_s));
+        match diff {
+            0 => self.time,
+            1..=19 => {
+                let ticks_per_unit = 10u64.pow(diff as u32);
+                let units = self.time / ticks_per_unit;
+                // Round a half unit up without adding to the tick counter.
+                units + u64::from(self.time % ticks_per_unit >= ticks_per_unit / 2)
+            }
+            20.. => 0, // Even half a unit exceeds u64::MAX ticks.
+            _ => self
+                .time
+                .saturating_mul(10u64.saturating_pow(diff.unsigned_abs())),
         }
     }
 
@@ -4134,20 +4399,100 @@ impl Simulator {
         format!("{}{}", mant, unit)
     }
 
-    /// Format a %t field (§21.2.1.5). `value` is the time argument in the
-    /// current scope's time unit ($time/$realtime already are); it is scaled to
-    /// the $timeformat unit, printed with the configured fraction digits and
-    /// suffix, and right-justified in the minimum field width.
-    /// `%t` body (unpadded) plus the minimum field width in effect —
-    /// `$timeformat`'s if called, else the §21.3.5 default of 20.
-    pub(super) fn format_time_parts(&self, value: f64) -> (String, usize) {
-        let (scope_unit_exp, _) = self.current_timescale_exp();
+    /// Scale a scope-unit value to the `$timeformat` unit and return the
+    /// unpadded %t body and minimum field width (§20.4.3, §21.2.1).
+    pub(super) fn format_time_parts(&self, value: &Value) -> (String, usize) {
+        self.format_time_parts_in(value, self.current_timescale_exp().0)
+    }
+
+    /// `format_time_parts` for a value in the unit 10^`scope_unit_exp` s: a
+    /// time read rewritten to its declaring scope's unit (§3.14.2.3) is
+    /// displayed from that unit, not the caller's.
+    pub(super) fn format_time_parts_in(
+        &self,
+        value: &Value,
+        scope_unit_exp: i32,
+    ) -> (String, usize) {
         let (tf_units, tf_prec, tf_suffix, tf_width) = self
             .time_format
             .clone()
             .unwrap_or_else(|| (Self::secs_to_exp(self.tick_s), 0, String::new(), 20));
-        let display = value * 10f64.powi(scope_unit_exp - tf_units);
+        let shift = scope_unit_exp - tf_units;
+        if (-19..=19).contains(&shift)
+            && !value.is_real
+            && !value.has_xz()
+            && (!value.is_signed
+                || value.get_bit(value.width.saturating_sub(1) as usize) == LogicBit::Zero)
+            && (64..value.width as usize).all(|bit| value.get_bit(bit) == LogicBit::Zero)
+            && let Some(integer) = value.to_u64()
+        {
+            return (
+                Self::format_integral_time(integer, shift, tf_prec, &tf_suffix),
+                tf_width,
+            );
+        }
+        let display = value.to_f64() * 10f64.powi(shift);
         let body = format!("{:.*}{}", tf_prec, display, tf_suffix);
         (body, tf_width)
+    }
+
+    /// The %t body and field width of the current simulation time, as for
+    /// `$realtime` (§20.3.3, §20.4.3). The tick counter is the time in the
+    /// global precision's unit, so it is scaled from that unit exactly; a
+    /// real in a coarser scope unit lost the low ticks above 2^53. An exact
+    /// display tie rounds to the even display value, as the real formatter
+    /// does below 2^53.
+    pub(super) fn format_current_time_parts(&self) -> (String, usize) {
+        let tick_exp = Self::secs_to_exp(self.tick_s);
+        let (tf_units, tf_prec, tf_suffix, tf_width) = self
+            .time_format
+            .clone()
+            .unwrap_or_else(|| (tick_exp, 0, String::new(), 20));
+        let shift = tick_exp - tf_units;
+        if (-19..=19).contains(&shift) {
+            return (
+                Self::format_integral_time(self.time, shift, tf_prec, &tf_suffix),
+                tf_width,
+            );
+        }
+        self.format_time_parts(&Value::from_f64(self.time_in_current_unit()))
+    }
+
+    /// Work in decimal so scaling and printing cannot lose low time bits.
+    fn format_integral_time(
+        value: u64,
+        shift: i32,
+        precision: usize,
+        suffix: &str,
+    ) -> String {
+        let digits = precision.min((-shift).max(0) as usize);
+        let exponent = shift + digits as i32;
+        let value = u128::from(value);
+        let scaled = if exponent >= 0 {
+            value * 10u128.pow(exponent as u32)
+        } else {
+            let divisor = 10u128.pow(exponent.unsigned_abs());
+            let twice_remainder = 2 * (value % divisor);
+            let quotient = value / divisor;
+            // Round an exact half to the even adjacent display value, using
+            // its decimal quotient even when f64 cannot distinguish the two.
+            quotient
+                + u128::from(
+                    twice_remainder > divisor
+                        || (twice_remainder == divisor && quotient % 2 != 0),
+                )
+        };
+        let radix = 10u128.pow(digits as u32);
+        let mut body = (scaled / radix).to_string();
+        if precision > 0 {
+            use std::fmt::Write as _;
+            body.push('.');
+            if digits > 0 {
+                let _ = write!(body, "{:0digits$}", scaled % radix);
+            }
+            body.extend(std::iter::repeat_n('0', precision - digits));
+        }
+        body.push_str(suffix);
+        body
     }
 }

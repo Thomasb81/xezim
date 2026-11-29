@@ -98,6 +98,9 @@ impl Simulator {
         {
             return self.vif_operand(&stripped);
         }
+        if let Some((bound, _)) = self.vif_member_operand(e) {
+            return Some(bound);
+        }
         match &e.kind {
             ExprKind::Index { expr, index } => {
                 if let ExprKind::Ident(h) = &expr.kind
@@ -144,38 +147,38 @@ impl Simulator {
                 if let Some(bound) = self.vif_frame_alias(raw) {
                     return Some(bound);
                 }
-                if !self.vif_name_possible(raw) {
+                let is_vif_prop = self.vif_prop_name_possible(raw);
+                if !is_vif_prop
+                    && !self.this_has_prop_vif(raw)
+                    && !self.is_interface_instance(raw)
+                    && self.static_vif_names.is_empty()
+                    && (self.viface_var_aliases.is_empty()
+                        || (!self.viface_var_aliases.contains_key(raw)
+                            && (self.contested_pkg_vars.is_empty()
+                                || !self
+                                    .viface_var_aliases
+                                    .contains_key(self.vif_variable_name(raw).as_ref()))))
+                {
+                    return None;
+                }
+                if self.local_stack.last().is_some_and(|l| l.contains_key(raw))
+                    || self
+                        .ref_alias_stack
+                        .last()
+                        .is_some_and(|m| m.contains_key(raw))
+                {
                     return None;
                 }
                 if let Some(th) = self.this_stack.last().copied().flatten() {
-                    if let Some((b, _)) = self.virtual_iface_bindings.get(&(th, raw.clone())) {
+                    if is_vif_prop
+                        && let Some((b, _)) = self.virtual_iface_binding_get(th, raw)
+                    {
                         return Some(Some(b.clone()));
                     }
-                    let hit = {
-                        let mut k = self.vif_key_scratch.borrow_mut();
-                        k.clear();
-                        {
-                            use std::fmt::Write as _;
-                            let _ = write!(k, "__vif_local__{}#{}", th, raw);
-                        }
-                        self.signals.get(k.as_str()).map(|v| v.to_sv_string())
-                    };
-                    if let Some(v) = hit {
-                        return Some(Some(v));
-                    }
-                }
-                let hit = {
-                    let mut k = self.vif_key_scratch.borrow_mut();
-                    k.clear();
+                    if !self.prop_vif_bindings.is_empty()
+                        && let Some(v) = self.prop_vif_bindings.get(&th).and_then(|m| m.get(raw))
                     {
-                        use std::fmt::Write as _;
-                        let _ = write!(k, "__vif_local__{}", raw);
-                    }
-                    self.signals.get(k.as_str()).map(|v| v.to_sv_string())
-                };
-                if let Some(v) = hit {
-                    if self.vif_flat_key_applies(raw) {
-                        return Some(Some(v));
+                        return Some(Some(v.clone()));
                     }
                 }
                 if let Some(b) = self.iface_alias_for(raw) {
@@ -194,26 +197,15 @@ impl Simulator {
                 // entirely, so the read went to `class_static_get` and a bound
                 // static vif again compared equal to null (§25.10).
                 if let Some(cls) = self.static_vif_bare_class() {
-                    // §6.21/§8.4: a LOCAL of the executing frame shadows the
-                    // class static, and this lookup answers straight from the
-                    // class cell, so it has to defer to the frame exactly as
-                    // `static_vif_slot_of_bare` below does. Without it a bound
-                    // static leaked through an uninitialised local here.
-                    if !self
-                        .local_stack
-                        .last()
-                        .is_some_and(|l| l.contains_key(raw.as_str()))
+                    // §8.26: inside a static method of a PARAMETERIZED class the
+                    // executing specialization IS the context, and the write
+                    // filed the binding under the spec key. The slot below is
+                    // base-canonical and would miss it, reporting a bound
+                    // static as null.
+                    if let Some(bound) =
+                        self.static_vif_binding_of_scope(&cls, raw, self.current_spec.as_ref())
                     {
-                        // §8.26: inside a static method of a PARAMETERIZED class the
-                        // executing specialization IS the context, and the write
-                        // filed the binding under the spec key. The slot below is
-                        // base-canonical and would miss it, reporting a bound
-                        // static as null.
-                        if let Some(bound) =
-                            self.static_vif_binding_of_scope(&cls, raw, self.current_spec.as_ref())
-                        {
-                            return Some(Some(bound));
-                        }
+                        return Some(Some(bound));
                     }
                 }
                 if self.static_vif_slot_of_bare(raw).is_some()
@@ -473,6 +465,59 @@ impl Simulator {
         self.vif_operand_handle_prop(oh, &prop)
     }
 
+    /// Fast zero-allocation classification for `e == null` / `e != null`:
+    /// `Some(true)` = bound vif, `Some(false)` = unbound vif (`null`),
+    /// `None` = not a vif operand.
+    pub(super) fn vif_operand_is_bound(&mut self, e: &Expression) -> Option<bool> {
+        if let ExprKind::Ident(h) = &e.kind
+            && h.path.len() == 1
+            && (self.module.packages.is_empty() || self.strip_package_lvalue(e).is_none())
+        {
+            let raw = h.path[0].name.name.as_str();
+            if let Some(frame) = self.local_vif_frame()
+                && let Some(bound) = frame.bindings.get(raw)
+            {
+                if frame.is_task_frame
+                    && self.ref_alias_stack.last().is_some_and(|m| m.contains_key(raw))
+                {
+                    return self.vif_frame_alias(raw).map(|o| o.is_some());
+                }
+                if bound.is_empty() {
+                    return Some(false);
+                }
+                return self.is_interface_instance(bound).then_some(true);
+            }
+            let is_vif_prop = self.vif_prop_name_possible(raw);
+            if !is_vif_prop
+                && !self.this_has_prop_vif(raw)
+                && !self.is_interface_instance(raw)
+                && self.static_vif_names.is_empty()
+                && self.viface_var_aliases.is_empty()
+            {
+                return None;
+            }
+            if self.local_stack.last().is_some_and(|l| l.contains_key(raw))
+                || self.ref_alias_stack.last().is_some_and(|m| m.contains_key(raw))
+            {
+                return None;
+            }
+            if let Some(th) = self.this_stack.last().copied().flatten() {
+                if is_vif_prop && self.virtual_iface_binding_get(th, raw).is_some() {
+                    return Some(true);
+                }
+                if !self.prop_vif_bindings.is_empty()
+                    && self
+                        .prop_vif_bindings
+                        .get(&th)
+                        .is_some_and(|m| m.contains_key(raw))
+                {
+                    return Some(true);
+                }
+            }
+        }
+        self.vif_operand_eval(e).map(|o| o.is_some())
+    }
+
     /// `obj.prop` classification for `vif_operand` — engages only when the
     /// receiver's class DECLARES `prop` as a virtual interface.
     pub(super) fn vif_operand_obj_prop(&self, obj: &str, prop: &str) -> Option<Option<String>> {
@@ -580,80 +625,138 @@ impl Simulator {
         )
     }
 
-    /// §25.9 `__vif_local__` keys on call entry: each formal takes its
-    /// actual's interface binding, or none. The keys are flat by formal
-    /// name, so the caller's values are returned for `vif_formals_exit` to
-    /// restore — a nested call with a same-named formal must not clobber
-    /// them.
-    pub(super) fn vif_formals_enter(
-        &mut self,
-        formals: &[(&str, Option<&Expression>)],
-    ) -> Vec<(String, Option<Value>)> {
-        // Resolve every actual before any key changes: an actual may name
-        // a caller formal that shares a key with an earlier callee formal.
-        let bound: Vec<Option<String>> = formals
-            .iter()
-            .map(|(_, a)| a.and_then(|a| self.resolve_vif_rhs_name_strict(a)))
-            .collect();
-        let mut saved = Vec::with_capacity(formals.len());
-        for ((name, _), nm) in formals.iter().zip(bound) {
-            // No key was ever made for this name and none is made now: the
-            // removal would find nothing, so nothing is written. An empty key
-            // marks the slot for the exit.
-            if nm.is_none() && !self.vif_local_names.contains(*name) {
-                saved.push((String::new(), None));
-                continue;
-            }
-            let key = format!("__vif_local__{}", name);
-            let prev = match nm {
-                Some(nm) => {
-                    self.vif_local_names.insert(name.to_string());
-                    self.signals.insert(key.clone(), Value::from_string(&nm))
-                }
-                None => self.signals.remove(&key),
-            };
-            saved.push((key, prev));
-        }
-        saved
+    /// Borrow the active subroutine's per-frame vif-alias table, if any.
+    #[inline]
+    pub(super) fn local_vif_frame(&self) -> Option<&VifAliasFrame> {
+        self.local_iface_aliases.last().and_then(Option::as_deref)
     }
 
-    /// On call exit: the bindings the `outputs` formals ended with, keyed by
-    /// formal name; then the caller's keys are put back.
-    pub(super) fn vif_formals_exit(
+    /// Borrow or lazily allocate the active subroutine's per-frame vif-alias table.
+    #[inline]
+    pub(super) fn local_vif_frame_mut(&mut self) -> Option<&mut VifAliasFrame> {
+        self.local_iface_aliases
+            .last_mut()
+            .map(|slot| slot.get_or_insert_with(|| Box::new(VifAliasFrame::default())).as_mut())
+    }
+
+    /// Whether the active `this` object has a type-parameterized vif binding for `raw`.
+    #[inline]
+    pub(super) fn this_has_prop_vif(&self, raw: &str) -> bool {
+        !self.prop_vif_bindings.is_empty()
+            && self
+                .this_stack
+                .last()
+                .copied()
+                .flatten()
+                .and_then(|th| self.prop_vif_bindings.get(&th))
+                .is_some_and(|m| m.contains_key(raw))
+    }
+
+    #[inline]
+    pub(super) fn virtual_iface_binding_get(
+        &self,
+        th: usize,
+        prop: &str,
+    ) -> Option<&(String, Option<String>)> {
+        if self.virtual_iface_bindings.is_empty() {
+            return None;
+        }
+        if self.virtual_iface_bindings.capacity() <= 16 {
+            return self
+                .virtual_iface_bindings
+                .iter()
+                .find(|((h, p), _)| *h == th && p == prop)
+                .map(|(_, v)| v);
+        }
+        self.virtual_iface_bindings.get(&(th, prop.to_string()))
+    }
+
+    /// Whether a concrete type-parameter binding string names a virtual interface.
+    pub(super) fn bound_type_is_vif(&self, bound: &str) -> bool {
+        let explicit = bound.trim_start().starts_with("virtual");
+        let base = bound
+            .trim_start_matches("virtual")
+            .trim()
+            .split(['#', '.'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        (self.module.interfaces.contains(base)
+            && (explicit
+                || !(self.module.classes.contains_key(base)
+                    || self.module.covergroups.contains_key(base))))
+            || self
+                .module
+                .typedef_types
+                .get(bound)
+                .is_some_and(|dt| self.is_virtual_iface_type(dt))
+            || bound.split_once("::").is_some_and(|(cls, leaf)| {
+                self.class_local_typedef(cls, leaf)
+                    .is_some_and(|dt| self.is_virtual_iface_type(dt))
+            })
+    }
+
+    /// Classify a formal type `dt` of a method of `(handle, cname)` as:
+    /// `Some(true)` = definitely a virtual interface in that specialization,
+    /// `Some(false)` = definitely not a virtual interface,
+    /// `None` = unresolved type reference / type parameter.
+    pub(super) fn method_formal_vif_kind(
         &mut self,
-        saved: Vec<(String, Option<Value>)>,
-        formals: &[(&str, Option<&Expression>)],
-        outputs: &[&str],
-    ) -> HashMap<String, String> {
-        let mut ended: HashMap<String, String> = HashMap::default();
-        for pn in outputs {
-            if !self.vif_local_names.contains(*pn) {
-                continue;
-            }
-            if let Some(v) = self.signals.get(&format!("__vif_local__{}", pn)) {
-                ended.insert(pn.to_string(), v.to_sv_string());
-            }
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> Option<bool> {
+        let mut cur = self.typedef_chain_scoped(dt);
+        if let DataType::TypeReference { name, .. } = cur
+            && !name.has_scope()
+            && let Some(lt) = self.class_local_typedef(cname, &name.name.name)
+        {
+            cur = self.typedef_chain_scoped(lt);
         }
-        for ((key, prev), (name, _)) in saved.into_iter().zip(formals.iter()) {
-            // Untouched on entry: the key exists only if the body made one.
-            let key = if key.is_empty() {
-                if !self.vif_local_names.contains(*name) {
-                    continue;
+        match cur {
+            DataType::Interface { .. } => Some(true),
+            DataType::TypeReference { name, .. } => {
+                let tn = name.name.name.as_str();
+                if self.module.interfaces.contains(tn) {
+                    return Some(
+                        !(self.module.classes.contains_key(tn)
+                            || self.module.covergroups.contains_key(tn)),
+                    );
                 }
-                format!("__vif_local__{}", name)
-            } else {
-                key
-            };
-            match prev {
-                Some(v) => {
-                    self.signals.insert(key, v);
+                if self.module.classes.contains_key(tn)
+                    || self.module.covergroups.contains_key(tn)
+                    || self.module.enum_members.contains_key(tn)
+                    || self.module.typedefs.contains_key(tn)
+                {
+                    return Some(false);
                 }
-                None => {
-                    self.signals.remove(&key);
+                if !self.class_member_names().params.contains(tn) {
+                    return None;
                 }
+                let tn = name.name.name.clone();
+                let cur_owned = cur.clone();
+                let bound = if handle == 0 {
+                    self.resolve_type_param_binding(&tn)
+                        .or_else(|| self.type_param_concrete_in(&cur_owned, cname))
+                } else {
+                    self.this_stack.push(Some(handle));
+                    let saved_spec = self.current_spec.take();
+                    let b = self.type_param_concrete_in(&cur_owned, cname).or_else(|| {
+                        let sp = self
+                            .heap
+                            .get(handle)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|i| i.spec.clone());
+                        self.resolve_type_param_with(&tn, &sp)
+                    });
+                    self.current_spec = saved_spec;
+                    self.this_stack.pop();
+                    b
+                };
+                bound.and_then(|b| self.bound_type_is_vif(&b).then_some(true))
             }
+            _ => Some(false),
         }
-        ended
     }
 
     /// Bind an out/inout actual to interface instance `inst`.
@@ -1059,6 +1162,11 @@ impl Simulator {
     }
 
     pub(super) fn resolve_vif_rhs_name_strict(&self, rvalue: &Expression) -> Option<String> {
+        if self.vif_tokens_stored
+            && let Some((bound, _)) = self.vif_member_operand(rvalue)
+        {
+            return bound;
+        }
         if !self.vif_rhs_possible(rvalue) {
             return None;
         }
@@ -1083,7 +1191,20 @@ impl Simulator {
             _ => None,
         };
         if let Some(d) = dotted {
-            if self.signal_name_to_id.contains_key(d.as_str()) || self.signals.contains_key(&d) {
+            if self.signal_name_to_id.contains_key(d.as_str())
+                || self.signals.contains_key(&d)
+                || self.module.arrays.contains_key(&d)
+                || self.module.arrays_2d.contains_key(&d)
+                || self.module.arrays_nd.contains_key(&d)
+                || self.module.dynamic_arrays.contains(&d)
+                || self.module.queue_vars.contains(&d)
+                || self.module.associative_arrays.contains_key(&d)
+                || self
+                    .module
+                    .var_decl_types
+                    .get(&d)
+                    .is_some_and(|dt| !self.is_virtual_iface_type(dt))
+            {
                 return None;
             }
         }
@@ -1108,6 +1229,100 @@ impl Simulator {
             Some(h) => h as usize,
             None => self.eval_ident_handle(obj).unwrap_or(0),
         }
+    }
+
+    fn vif_member_leaf(&self, name: &str) -> bool {
+        !self.module.interfaces.is_empty()
+            && self
+                .vif_member_leaves
+                .get_or_init(|| {
+                    self.module.var_decl_types.as_map().iter()
+                        .filter_map(|(name, dt)| {
+                            let (_, leaf) = name.rsplit_once('.')?;
+                            Self::dt_is_virtual_iface(dt, &self.module).then(|| leaf.to_string())
+                        })
+                        .collect()
+                })
+                .contains(name)
+    }
+
+    // §25.9, §7.2: unpacked struct members are individual signals. Store
+    // the interface token there so a whole-struct copy also copies the handle.
+    fn vif_member_store(&self, e: &Expression) -> Option<(String, Option<String>)> {
+        let leaf = match &e.kind {
+            ExprKind::Ident(h) if h.path.len() > 1 => h.path.last()?.name.name.as_str(),
+            ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+            _ => return None,
+        };
+        if !self.vif_member_leaf(leaf) {
+            return None;
+        }
+        let root = Self::member_path_head(e)?;
+        if self.frame_get(root).is_some() {
+            return None;
+        }
+        let flat;
+        let h = match &e.kind {
+            ExprKind::Ident(h) => h,
+            _ => {
+                flat = Self::member_chain_as_flat_ident(e)?;
+                match &flat.kind {
+                    ExprKind::Ident(h) => h,
+                    _ => return None,
+                }
+            }
+        };
+        let name = self.resolve_hier_name(h).into_owned();
+        if self.frame_get(&name).is_some() {
+            return None;
+        }
+        let dt = self.module.var_decl_types.get(&name)?;
+        if self.module.arrays.contains_key(&name)
+            || self.module.arrays_2d.contains_key(&name)
+            || self.module.arrays_nd.contains_key(&name)
+            || self.module.dynamic_arrays.contains(&name)
+            || self.module.queue_vars.contains(&name)
+            || self.module.associative_arrays.contains_key(&name)
+        {
+            return None;
+        }
+        match self.typedef_chain_scoped(dt) {
+            DataType::Interface { modport, .. } => {
+                Some((name, modport.as_ref().map(|mp| mp.name.clone())))
+            }
+            _ if self.is_virtual_iface_type(dt) => Some((name, None)),
+            _ => None,
+        }
+    }
+
+    fn vif_member_operand(&self, e: &Expression) -> Option<(Option<String>, Option<String>)> {
+        let (name, modport) = self.vif_member_store(e)?;
+        let bound = self.get_signal_value_by_name(&name)
+            .and_then(|v| v.to_u64())
+            .and_then(|token| self.iface_by_token(token))
+            .map(str::to_string);
+        Some((bound, modport))
+    }
+
+    pub(super) fn bind_vif_member(&mut self, lvalue: &Expression, rvalue: &Expression) -> bool {
+        let Some((name, _)) = self.vif_member_store(lvalue) else {
+            return false;
+        };
+        let bound = if let ExprKind::Call { .. } = &rvalue.kind {
+            let value = self.eval_expr(rvalue);
+            value
+                .to_u64()
+                .and_then(|token| self.iface_by_token(token))
+                .map(str::to_string)
+        } else if let Some(bound) = self.vif_operand(rvalue) {
+            bound
+        } else {
+            self.resolve_vif_rhs_name_strict(rvalue)
+        };
+        let token = bound.as_deref().map_or(0, Self::iface_handle_token);
+        self.vif_tokens_stored |= bound.is_some();
+        self.set_signal_value_by_name(&name, Value::from_u64(token, 32));
+        true
     }
 
     pub(super) fn try_bind_virtual_iface_inner(
@@ -1151,25 +1366,46 @@ impl Simulator {
                     // virtual-interface element is an independent alias to the
                     // corresponding structural interface instance.
                     if let Some(&(lo, hi, _)) = self.module.arrays.get(name) {
-                        if let ExprKind::Ident(rhs_h) = &rvalue.kind {
-                            if rhs_h.path.len() == 1 && rhs_h.path[0].selects.is_empty() {
-                                let rhs_base = &rhs_h.path[0].name.name;
-                                let targets: Vec<String> = (lo..=hi)
-                                    .map(|idx| format!("{}[{}]", rhs_base, idx))
-                                    .collect();
-                                if targets
-                                    .iter()
-                                    .all(|target| self.is_interface_instance(target))
+                        let lhs_dims = self.module.unpacked_decl_dims.get(name)
+                            .and_then(|dims| dims.first()).copied()
+                            .unwrap_or_else(|| if self.module.descending_arrays.contains(name) {
+                                (hi, lo)
+                            } else { (lo, hi) });
+                        let rhs = match &rvalue.kind {
+                            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                                let base = &h.path[0].name.name;
+                                let bounds = self.module.unpacked_decl_dims.get(base)
+                                    .and_then(|dims| dims.first()).copied().unwrap_or(lhs_dims);
+                                Some((base, bounds))
+                            }
+                            ExprKind::RangeSelect { expr, kind: RangeKind::Constant, left, right } => {
+                                if let ExprKind::Ident(h) = &expr.kind
+                                    && h.path.len() == 1 && h.path[0].selects.is_empty()
                                 {
-                                    for (idx, target) in (lo..=hi).zip(targets) {
-                                        self.vif_tokens_stored = true;
-                                        self.set_signal_value_by_name(
-                                            &format!("{}[{}]", name, idx),
-                                            Value::from_u64(Self::iface_handle_token(&target), 32),
-                                        );
-                                    }
-                                    return true;
+                                    let l = self.eval_expr(left).to_i64();
+                                    let r = self.eval_expr(right).to_i64();
+                                    l.zip(r).map(|dims| (&h.path[0].name.name, dims))
+                                } else { None }
+                            }
+                            _ => None,
+                        };
+                        if let Some((base, (left, right))) = rhs
+                            && left.abs_diff(right) == lo.abs_diff(hi)
+                        {
+                            let targets: Vec<_> = (lo..=hi).map(|idx| {
+                                let offset = idx.abs_diff(lhs_dims.0) as i64;
+                                let actual = if left <= right { left + offset } else { left - offset };
+                                format!("{base}[{actual}]")
+                            }).collect();
+                            if targets.iter().all(|target| self.is_interface_instance(target)) {
+                                for (idx, target) in (lo..=hi).zip(targets) {
+                                    self.vif_tokens_stored = true;
+                                    self.set_signal_value_by_name(
+                                        &format!("{name}[{idx}]"),
+                                        Value::from_u64(Self::iface_handle_token(&target), 32),
+                                    );
                                 }
+                                return true;
                             }
                         }
                     }
@@ -1204,8 +1440,8 @@ impl Simulator {
                         // value path stores the null handle — keeping a
                         // later `vif == null` true.
                         if frame_local {
-                            if let Some(f) = self.local_iface_aliases.last_mut() {
-                                f.insert(name.to_string(), String::new());
+                            if let Some(f) = self.local_vif_frame_mut() {
+                                f.bindings.insert(name.to_string(), String::new());
                             }
                         } else {
                             self.viface_var_aliases.remove(name);
@@ -1216,23 +1452,25 @@ impl Simulator {
                         // arm). Without this, accessor-style getters returned
                         // only the sentinel and the alias was lost.
                         self.last_vif_return = None;
+                        self.pending_vif_return = None;
                         let v = self.eval_expr(rvalue);
-                        let returned = self.last_vif_return.take().or_else(|| {
+                        let pending = self.pending_vif_return.take();
+                        let returned = self.last_vif_return.take().or(pending).or_else(|| {
                             v.to_u64()
                                 .and_then(|token| self.iface_by_token(token))
                                 .map(str::to_string)
                         });
                         if let Some(bound) = returned {
                             if frame_local {
-                                if let Some(f) = self.local_iface_aliases.last_mut() {
-                                    f.insert(name.to_string(), bound);
+                                if let Some(f) = self.local_vif_frame_mut() {
+                                    f.bindings.insert(name.to_string(), bound);
                                 }
                             } else {
                                 self.viface_var_aliases.insert(name.to_string(), bound);
                             }
                         } else if frame_local {
-                            if let Some(f) = self.local_iface_aliases.last_mut() {
-                                f.insert(name.to_string(), String::new());
+                            if let Some(f) = self.local_vif_frame_mut() {
+                                f.bindings.insert(name.to_string(), String::new());
                             }
                         } else {
                             self.viface_var_aliases.remove(name);
@@ -1249,8 +1487,8 @@ impl Simulator {
                             // existence checks pass.
                             let token = Self::iface_handle_token(&bound);
                             if frame_local {
-                                if let Some(f) = self.local_iface_aliases.last_mut() {
-                                    f.insert(name.clone(), bound);
+                                if let Some(f) = self.local_vif_frame_mut() {
+                                    f.bindings.insert(name, bound);
                                 }
                             } else {
                                 self.viface_var_aliases.insert(name, bound);
@@ -1268,8 +1506,8 @@ impl Simulator {
                             self.eval_expr(rvalue)
                         };
                         if frame_local {
-                            if let Some(f) = self.local_iface_aliases.last_mut() {
-                                f.insert(name.to_string(), String::new());
+                            if let Some(f) = self.local_vif_frame_mut() {
+                                f.bindings.insert(name.to_string(), String::new());
                             }
                         } else {
                             self.viface_var_aliases.remove(name);
@@ -1670,6 +1908,11 @@ impl Simulator {
         if let Some(local) = self.strip_own_definition_name(rvalue) {
             return self.resolve_vif_rhs_name(&local);
         }
+        if self.vif_tokens_stored
+            && let Some((bound, _)) = self.vif_member_operand(rvalue)
+        {
+            return bound;
+        }
         if let Some(b) = self.static_vif_binding(rvalue) {
             return Some(b);
         }
@@ -1690,58 +1933,40 @@ impl Simulator {
             // `v` — a bound vif of the current `this`, else a vif
             // formal/local alias (LRM §25.9), else a direct instance.
             ExprKind::Ident(h) if h.path.len() == 1 => {
-                let raw = h.path[0].name.name.clone();
-                if let Some(bound) = self.vif_frame_alias(&raw) {
+                let raw = h.path[0].name.name.as_str();
+                if let Some(bound) = self.vif_frame_alias(raw) {
                     return bound;
                 }
+                if self.local_stack.last().is_some_and(|l| l.contains_key(raw))
+                    || self
+                        .ref_alias_stack
+                        .last()
+                        .is_some_and(|m| m.contains_key(raw))
+                {
+                    return None;
+                }
                 if let Some(th) = self.this_stack.last().copied().flatten() {
-                    if let Some((b, _)) = self.virtual_iface_bindings.get(&(th, raw.clone())) {
+                    if !self.virtual_iface_bindings.is_empty()
+                        && self.vif_prop_name_possible(raw)
+                        && let Some((b, _)) = self.virtual_iface_binding_get(th, raw)
+                    {
                         return Some(b.clone());
                     }
-                }
-                // Check for a recorded local/module-level vif binding: when
-                // config_db GET lands into a variable with no class context, we
-                // record the interface name in signals["__vif_local__<var>"] so a
-                // later `obj.vif_prop = local_var` can propagate the binding.
-                if let Some(th) = self.this_stack.last().copied().flatten() {
-                    let hit = {
-                        let mut k = self.vif_key_scratch.borrow_mut();
-                        k.clear();
-                        {
-                            use std::fmt::Write as _;
-                            let _ = write!(k, "__vif_local__{}#{}", th, raw);
-                        }
-                        self.signals.get(k.as_str()).map(|v| v.to_sv_string())
-                    };
-                    if let Some(s) = hit {
-                        if !s.is_empty() {
-                            return Some(s);
-                        }
-                    }
-                }
-                let hit = {
-                    let mut k = self.vif_key_scratch.borrow_mut();
-                    k.clear();
+                    if !self.prop_vif_bindings.is_empty()
+                        && let Some(s) = self.prop_vif_bindings.get(&th).and_then(|m| m.get(raw))
                     {
-                        use std::fmt::Write as _;
-                        let _ = write!(k, "__vif_local__{}", raw);
-                    }
-                    self.signals.get(k.as_str()).map(|v| v.to_sv_string())
-                };
-                if let Some(s) = hit {
-                    if !s.is_empty() && self.vif_flat_key_applies(&raw) {
-                        return Some(s);
+                        return Some(s.clone());
                     }
                 }
                 // §23.9: a local or a property of `this` hides a same-named
                 // interface instance (or vif alias) of an enclosing scope.
-                if self.data_name_shadows_iface(&raw) {
+                if self.data_name_shadows_iface(raw) {
                     return None;
                 }
-                if let Some(b) = self.iface_alias_for(&raw) {
+                if let Some(b) = self.iface_alias_for(raw) {
                     return Some(b);
                 }
-                Some(raw)
+                Some(raw.to_string())
             }
             // `obj.v` — a bound vif of another object.
             ExprKind::Ident(h) if h.path.len() == 2 => {
@@ -1884,7 +2109,7 @@ impl Simulator {
             .def_name;
         self.module
             .modport_member_dirs
-            .contains_key(&(def.clone(), mp))
+            .contains_key(&(def.to_string(), mp))
             .then_some(inst)
     }
 
@@ -2191,13 +2416,28 @@ impl Simulator {
         expr: &Expression,
         value: Value,
     ) -> Value {
-        if !Self::formal_may_carry_vif(&port.data_type)
-            || !self.is_virtual_iface_type(&port.data_type)
-            || self.vif_collection_formal(port)
-        {
+        let is_vif = Self::formal_may_carry_vif(&port.data_type)
+            && self.is_virtual_iface_type(&port.data_type)
+            && !self.vif_collection_formal(port);
+        self.vif_argument_value_resolved(
+            is_vif,
+            matches!(port.direction, crate::ast::types::PortDirection::Output),
+            expr,
+            value,
+        )
+    }
+
+    pub(super) fn vif_argument_value_resolved(
+        &self,
+        is_vif: bool,
+        is_output: bool,
+        expr: &Expression,
+        value: Value,
+    ) -> Value {
+        if !is_vif {
             return value;
         }
-        if matches!(port.direction, crate::ast::types::PortDirection::Output) {
+        if is_output {
             return Value::zero(32);
         }
         if value
@@ -2215,9 +2455,8 @@ impl Simulator {
     /// §13.5.1/§25.9: is `port` a COLLECTION of virtual interfaces (`virtual
     /// X f[]`, `f[$]`, `f[2]`, a typedef'd `vif_arr_t f`)? Its elements hold
     /// the handle tokens, bound by the collection binders; the scalar alias
-    /// machinery (`__vif_local__`, `local_iface_aliases`, the output
-    /// writeback) must leave it alone — treating it as one scalar vif
-    /// aliased the whole array to null (#925).
+    /// machinery (`local_iface_aliases`, the output writeback) must leave it alone —
+    /// treating it as one scalar vif aliased the whole array to null (#925).
     pub(super) fn vif_collection_formal(&self, port: &crate::ast::decl::FunctionPort) -> bool {
         if !port.dimensions.is_empty() {
             return true;
@@ -2262,10 +2501,7 @@ impl Simulator {
     /// A getter used as an argument has already delivered its token to the
     /// formal. Its return marker must not bind the callee's scalar result.
     pub(super) fn consume_vif_argument_return(&mut self) {
-        if self.vif_return_pending {
-            self.signals.remove("__vif_return__");
-            self.vif_return_pending = false;
-        }
+        self.pending_vif_return = None;
         self.last_vif_return = None;
     }
 
@@ -2358,6 +2594,181 @@ impl Simulator {
             }),
             span,
         ))
+    }
+
+    /// §14.3, §27.6: the segments of `h` as a clocking key spells them. A
+    /// constant select of a segment before the last names a generate copy or
+    /// an instance-array element, so it is part of the scope's name
+    /// (`gen[1].cb`), as it is in signal keys. `None` when no such segment
+    /// has a select, or one is not constant (no scope is named then).
+    pub(super) fn clocking_scoped_segs(h: &HierarchicalIdentifier) -> Option<Vec<String>> {
+        let n = h.path.len();
+        if n < 2 || h.path[..n - 1].iter().all(|s| s.selects.is_empty()) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        for (i, s) in h.path.iter().enumerate() {
+            let mut name = s.name.name.clone();
+            if i + 1 < n {
+                for sel in &s.selects {
+                    use std::fmt::Write as _;
+                    let _ = write!(name, "[{}]", Self::try_const_u64(sel)?);
+                }
+            }
+            out.push(name);
+        }
+        Some(out)
+    }
+
+    /// `clocking_scoped_segs` of a path in any of its shapes: the parser
+    /// writes `gen[1].cb` as a member access of an element select.
+    pub(super) fn clocking_term_segs(e: &Expression) -> Option<Vec<String>> {
+        // Only a chain that selects before its last segment names an indexed
+        // scope; any other chain is left before a segment is copied.
+        fn selects_a_scope(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::MemberAccess { expr, .. } => match &expr.kind {
+                    ExprKind::Index { .. } => true,
+                    _ => selects_a_scope(expr),
+                },
+                ExprKind::Index { expr, .. } => selects_a_scope(expr),
+                ExprKind::Ident(h) => {
+                    h.path.len() > 1
+                        && h.path[..h.path.len() - 1]
+                            .iter()
+                            .any(|s| !s.selects.is_empty())
+                }
+                _ => false,
+            }
+        }
+        if !matches!(e.kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_))
+            || !selects_a_scope(e)
+        {
+            return None;
+        }
+        let mut path = Vec::new();
+        if !Self::fold_hier_path_segments(e, &mut path) {
+            return None;
+        }
+        Self::clocking_scoped_segs(&HierarchicalIdentifier {
+            root: None,
+            path,
+            span: e.span,
+            cached_signal_id: crate::ast::cache::SignalCache::new(None),
+            cached_resolved_name: crate::ast::cache::NameCache::new(),
+            bound: crate::ast::binding::Bound::UNSET,
+        })
+    }
+
+    /// Whether `s` is the name of a clocking block (the last segment of a
+    /// key in `clocking_meta`). A key whose last byte differs is passed over
+    /// before any comparison: this runs for every member read of an element
+    /// in a design that has a clocking block.
+    pub(super) fn names_clocking_block(&self, s: &str) -> bool {
+        let s = s.as_bytes();
+        let Some(&end) = s.last() else {
+            return false;
+        };
+        self.clocking_meta.keys().any(|k| {
+            let k = k.as_bytes();
+            k.last() == Some(&end)
+                && (k.len() == s.len() || (k.len() > s.len() && k[k.len() - s.len() - 1] == b'.'))
+                && k.ends_with(s)
+        })
+    }
+
+    /// The clocking-key segments of a hierarchical name read as a clockvar
+    /// (`gen[1].cb.a`, `cb.a`): `clocking_scoped_segs` when a select names a
+    /// scope and the last or the second-last segment names a clocking
+    /// block, else `None` (the plain names). The names are checked before
+    /// the path is copied: a read of a member of an element (`s[0].i.x`)
+    /// comes here on every evaluation.
+    pub(super) fn clocking_scoped_read_segs(
+        &self,
+        h: &HierarchicalIdentifier,
+    ) -> Option<Vec<String>> {
+        let n = h.path.len();
+        if n < 2
+            || !self.clocking_in_indexed_scope
+            || h.path[..n - 1].iter().all(|s| s.selects.is_empty())
+            || !h.path[n - 2..]
+                .iter()
+                .any(|s| self.names_clocking_block(&s.name.name))
+        {
+            return None;
+        }
+        Self::clocking_scoped_segs(h)
+    }
+
+    /// §14.3, §27.6: a clocking block, or a clockvar of one, named through
+    /// an indexed scope (`@(gen[2].cb)`, `gen[1].cb.a`, `u[0].cb`), as the
+    /// flat identifier the clocking arms resolve: its segments spell the
+    /// index (`gen[2]`). `None` for any other expression.
+    pub(super) fn clocking_indexed_term_as_ident(&self, e: &Expression) -> Option<Expression> {
+        if !self.clocking_in_indexed_scope {
+            return None;
+        }
+        // The block is the last segment, or the one before a clockvar. This
+        // is checked on the names as written, before the path is copied: it
+        // runs for every member read of an element (`s[0].i.x`).
+        fn tail_name(e: &Expression) -> Option<&str> {
+            match &e.kind {
+                ExprKind::MemberAccess { member, .. } => Some(member.name.as_str()),
+                ExprKind::Index { expr, .. } => tail_name(expr),
+                ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
+                _ => None,
+            }
+        }
+        let (last, prev) = match &e.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                (Some(member.name.as_str()), tail_name(expr))
+            }
+            ExprKind::Ident(h) if h.path.len() > 1 => (
+                h.path.last().map(|s| s.name.name.as_str()),
+                Some(h.path[h.path.len() - 2].name.name.as_str()),
+            ),
+            _ => return None,
+        };
+        let block = |s: &str| self.names_clocking_block(s);
+        if !last.is_some_and(block) && !prev.is_some_and(block) {
+            return None;
+        }
+        let segs = Self::clocking_term_segs(e)?;
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        if self.resolve_clocking_key(&refs).is_none()
+            && self.resolve_clocking_key(&refs[..refs.len() - 1]).is_none()
+        {
+            return None;
+        }
+        Some(Expression::new(
+            ExprKind::Ident(HierarchicalIdentifier {
+                root: None,
+                path: segs
+                    .into_iter()
+                    .map(|name| crate::ast::expr::HierPathSegment {
+                        name: crate::ast::Identifier { name, span: e.span },
+                        selects: Vec::new(),
+                    })
+                    .collect(),
+                span: e.span,
+                cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                cached_resolved_name: crate::ast::cache::NameCache::new(),
+                bound: crate::ast::binding::Bound::UNSET,
+            }),
+            e.span,
+        ))
+    }
+
+    /// `h`'s path as clocking-key segments: `scoped` (from
+    /// `clocking_scoped_segs`) when it has one, else the plain names.
+    pub(super) fn clocking_segs<'h>(
+        h: &'h HierarchicalIdentifier,
+        scoped: &'h Option<Vec<String>>,
+    ) -> Vec<&'h str> {
+        match scoped {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => h.path.iter().map(|s| s.name.name.as_str()).collect(),
+        }
     }
 
     pub(super) fn resolve_clocking_key(&self, segs: &[&str]) -> Option<String> {
@@ -2881,6 +3292,12 @@ impl Simulator {
     ) -> Option<(String, Option<String>)> {
         let (last, owner) = segs.split_last()?;
         let name = last.name.name.as_str();
+        if self.vif_tokens_stored && !owner.is_empty() && self.vif_member_leaf(name) {
+            let e = Self::hier_ident_expr(segs.to_vec(), last.name.span);
+            if let Some((bound, modport)) = self.vif_member_operand(&e) {
+                return bound.map(|bound| (bound, modport));
+            }
+        }
         let elem = match last.selects.as_slice() {
             [] => None,
             [sel] => Some(sel),
@@ -3218,6 +3635,11 @@ impl Simulator {
                 expr: owner,
                 member,
             } => {
+                if self.vif_tokens_stored
+                    && let Some((bound, modport)) = self.vif_member_operand(recv)
+                {
+                    return bound.map(|bound| (bound, modport));
+                }
                 // §8.25/§25.9: a static vif of a specialization,
                 // `G#(virtual pif)::one`, binds per specialization.
                 // §26.3: a static vif of a PACKAGE-qualified class,
@@ -3356,7 +3778,7 @@ impl Simulator {
     ) -> Expression {
         let mut expr = Self::hier_ident_expr(path, span);
         if let ExprKind::Ident(h) = &mut expr.kind {
-            h.root = Some("$root".to_string());
+            h.root = Some(crate::ast::expr::HierRoot::Root);
         }
         expr
     }
@@ -3439,12 +3861,19 @@ impl Simulator {
     /// segment names a modport of the interface instance the preceding
     /// prefix resolves to.
     fn modport_strip_chain(&self, e: &Expression) -> Option<Expression> {
+        if let Some(member) = self.indexed_modport_member(e) {
+            return Some(member);
+        }
         // Only a pure `.name` chain (or a flat multi-segment ident) has a
         // well-defined dotted spelling to strip; selects, calls and indices
         // keep their shape and stay with the machinery that owns them. An
         // inner segment must be spelled like some modport: the common chain
         // leaves here without allocating.
-        let (root, names, span): (Option<String>, Vec<String>, crate::ast::Span) = match &e.kind {
+        let (root, names, span): (
+            Option<crate::ast::expr::HierRoot>,
+            Vec<String>,
+            crate::ast::Span,
+        ) = match &e.kind {
             ExprKind::Ident(h)
                 if h.path.len() >= 3
                     && h.path.iter().all(|s| s.selects.is_empty())
@@ -3573,6 +4002,131 @@ impl Simulator {
         self.vif_rebase_chain(e)
     }
 
+    /// The last name of every unpacked variable (array, queue, dynamic or
+    /// associative array, unpacked structure) declared below a scope.
+    fn scoped_unpacked_leaves(&self) -> &HashSet<String> {
+        self.scoped_unpacked_leaves.get_or_init(|| {
+            let mut set: HashSet<String> = HashSet::default();
+            let mut add = |name: &str| {
+                if let Some((_, leaf)) = name.rsplit_once('.') {
+                    let leaf = leaf.split('[').next().unwrap_or(leaf);
+                    if !set.contains(leaf) {
+                        set.insert(leaf.to_string());
+                    }
+                }
+            };
+            let m = &self.module;
+            m.arrays.keys().for_each(|n| add(n));
+            m.arrays_2d.keys().for_each(|n| add(n));
+            m.arrays_nd.keys().for_each(|n| add(n));
+            m.dynamic_arrays.iter().for_each(|n| add(n));
+            m.queue_vars.iter().for_each(|n| add(n));
+            m.associative_arrays.keys().for_each(|n| add(n));
+            for (name, dt) in m.var_decl_types.as_map() {
+                if name.contains('.') && self.unpacked_struct_of(dt).is_some() {
+                    add(name);
+                }
+            }
+            set
+        })
+    }
+
+    /// §25.9, §7.6: the bound instance's variable for a member chain through
+    /// a virtual interface that names an unpacked aggregate (an array, a
+    /// queue, a dynamic or associative array, an unpacked structure), so the
+    /// whole-aggregate copy, read and comparison paths, which resolve their
+    /// operands by name, take the same variable a hierarchical reference
+    /// does. `None` for any other expression, a scalar member included.
+    pub(super) fn vif_aggregate_canon(&mut self, e: &Expression) -> Option<Expression> {
+        match &e.kind {
+            ExprKind::Ident(h) if h.path.len() >= 2 => {}
+            ExprKind::MemberAccess { .. } => {}
+            _ => return None,
+        }
+        // No virtual interface is bound (the gate of `vif_rebase_expr`), or
+        // no name in the chain is an unpacked variable of any scope: the
+        // common scalar access (`vif.valid = 1`) stops here.
+        if !self.iface_alias_possible()
+            && self.virtual_iface_bindings.is_empty()
+            && self.static_vif_bindings.is_empty()
+            && !self.vif_tokens_stored
+            && self.recv_call_memo.is_empty()
+        {
+            return None;
+        }
+        let leaves = self.scoped_unpacked_leaves();
+        let mut cur = e;
+        let mut possible = false;
+        loop {
+            match &cur.kind {
+                ExprKind::MemberAccess { expr, member } => {
+                    possible |= leaves.contains(member.name.as_str());
+                    cur = expr;
+                }
+                ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => cur = expr,
+                ExprKind::Ident(h) => {
+                    possible |= h.path[1..]
+                        .iter()
+                        .any(|s| leaves.contains(s.name.name.as_str()));
+                    break;
+                }
+                _ => break,
+            }
+            if possible {
+                break;
+            }
+        }
+        if !possible {
+            return None;
+        }
+        // §26.3: a handle held in a package (`pkg::vh.arr`) is stored under
+        // its own name, as `vif_recv_target` reads it.
+        let unqualified = if self.module.packages.is_empty() {
+            None
+        } else {
+            self.strip_package_lvalue(e).or_else(|| match &e.kind {
+                ExprKind::MemberAccess { expr, member } => {
+                    let recv = self.strip_package_lvalue(expr)?;
+                    Some(Expression::new(
+                        ExprKind::MemberAccess {
+                            expr: Box::new(recv),
+                            member: member.clone(),
+                        },
+                        e.span,
+                    ))
+                }
+                _ => None,
+            })
+        };
+        let rebased = self.vif_rebase_expr(unqualified.as_ref().unwrap_or(e))?;
+        // An array or collection of the instance under its stored name, one
+        // flat identifier: the whole-array paths look their operand up by
+        // it, and a one-segment name is not rebound through a property
+        // again. (An associative array is none of the shapes
+        // `is_unpacked_aggregate_operand` probes.)
+        if let ExprKind::Ident(h) = &rebased.kind
+            && h.path.iter().all(|s| s.selects.is_empty())
+        {
+            let flat = h
+                .path
+                .iter()
+                .map(|s| s.name.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            if self.module.associative_arrays.contains_key(&flat)
+                || self.module.dynamic_arrays.contains(&flat)
+                || self.module.queue_vars.contains(&flat)
+                || self.module.arrays.contains_key(&flat)
+                || self.module.arrays_2d.contains_key(&flat)
+                || self.module.arrays_nd.contains_key(&flat)
+            {
+                return Some(Self::flat_name_ident(flat, rebased.span));
+            }
+        }
+        self.is_unpacked_aggregate_operand(&rebased)
+            .then_some(rebased)
+    }
+
     /// A flattened path: the first prefix `path[..=i]` (with at least one
     /// segment after it) that is a bound vif is replaced by the bound
     /// instance's path.
@@ -3590,7 +4144,8 @@ impl Simulator {
             let seg = &h.path[i];
             let name = seg.name.name.as_str();
             if !(self.vif_prop_name_possible(name)
-                || (i == 0 && (alias_possible || self.vif_tokens_stored)))
+                || (i == 0 && (alias_possible || self.vif_tokens_stored))
+                || (i != 0 && self.vif_tokens_stored && self.vif_member_leaf(name)))
             {
                 continue;
             }
@@ -3705,28 +4260,33 @@ impl Simulator {
     /// a module-level vif variable alias)?
     #[inline]
     pub(super) fn iface_alias_possible(&self) -> bool {
-        self.local_iface_aliases
-            .last()
-            .is_some_and(|m| !m.is_empty())
+        self.local_vif_frame()
+            .is_some_and(|m| !m.bindings.is_empty())
             || !self.viface_var_aliases.is_empty()
     }
 
     /// Could the bare name `raw` resolve through any virtual-interface
-    /// source: an alias, a vif property (binding keys are vif properties),
-    /// a `__vif_local__` key, or an interface instance of that name? When
-    /// false every vif lookup on it misses.
+    /// source: an alias in the active frame or module scope, a vif property,
+    /// a per-object type-parameterized vif binding, or an interface instance
+    /// of that name? When false every vif lookup on it misses.
     pub(super) fn vif_name_possible(&self, raw: &str) -> bool {
-        self.iface_alias_possible()
-            || self.class_member_names().vif_props.contains(raw)
-            || self.vif_local_names.contains(raw)
+        self.local_vif_frame()
+            .is_some_and(|f| f.bindings.contains_key(raw))
+            || (!self.viface_var_aliases.is_empty()
+                && (self.viface_var_aliases.contains_key(raw)
+                    || (!self.contested_pkg_vars.is_empty()
+                        && self
+                            .viface_var_aliases
+                            .contains_key(self.vif_variable_name(raw).as_ref()))))
+            || self.vif_prop_name_possible(raw)
+            || self.this_has_prop_vif(raw)
             || self.is_interface_instance(raw)
     }
 
     /// Could `resolve_vif_rhs_name(e)` come back with an interface-instance
     /// name? Its sources: a vif binding (keyed by a vif property name), a
-    /// `__vif_local__` key, an alias, the name itself, an interface instance
-    /// reached by path (whose last segment is a tail of an instance path),
-    /// or an element `a[i]` of an interface-instance array. When false the
+    /// frame-local alias, an interface instance reached by path (whose last
+    /// segment is a tail of an instance path), or an element `a[i]` of an interface-instance array. When false the
     /// strict resolver returns None and callers filtering on
     /// `is_interface_instance` find nothing; the resolver only reads state.
     pub(super) fn vif_rhs_possible(&self, e: &Expression) -> bool {
@@ -3795,7 +4355,10 @@ impl Simulator {
                         // §25.10: an element of a vif array / collection
                         // (`vq[i]`, `pa[i]`).
                         || self.vif_prop_name_possible(n)
-                        || self.vif_local_names.contains(n)
+                        || self
+                            .local_vif_frame()
+                            .is_some_and(|f| f.bindings.contains_key(n))
+                        || self.this_has_prop_vif(n)
                         || self.module.var_decl_types.get(n)
                             .is_some_and(|dt| self.is_virtual_iface_type(dt))
                         || (self.vif_tokens_stored && self.vif_collection(n))
@@ -3825,7 +4388,7 @@ impl Simulator {
                 .module
                 .instances
                 .iter()
-                .filter(|i| self.module.interfaces.contains(&i.def_name))
+                .filter(|i| self.module.interfaces.contains(i.def_name.as_str()))
             {
                 let p = inst.path.as_str();
                 tails.insert(p.to_string());
@@ -3876,48 +4439,34 @@ impl Simulator {
         }
     }
 
-    /// §23.9/§25.9: task formals use their binding frame. Function formals
-    /// retain flat-slot lookup for bound values and an explicit null marker
-    /// for unbound ones. Generic class aliases are not vif variables.
+    /// §23.9/§25.9: per-frame virtual-interface formal and local aliases.
+    /// Returns `Some(Some(inst))` if bound, `Some(None)` if declared vif and
+    /// unbound (`null`), or `None` if `name` is not a vif alias in this frame.
     pub(super) fn vif_frame_alias(&self, name: &str) -> Option<Option<String>> {
-        let frame = self.local_iface_aliases.last()?;
-        if !frame.contains_key("__xezim_task_vif_frame__") {
-            // Function formals also carry an explicit null marker. Bound
-            // function values keep their existing flat-slot lookup order.
-            return (frame.get(name).is_some_and(String::is_empty)
-                && self
-                    .local_stack
-                    .last()
-                    .is_some_and(|f| f.contains_key(name)))
-            .then_some(None);
+        let frame = self.local_vif_frame()?;
+        let bound = frame.bindings.get(name)?;
+        if frame.is_task_frame
+            && let Some(storage) = self.ref_alias_stack.last().and_then(|m| m.get(name))
+        {
+            let b = self
+                .ref_alias_peek(storage)
+                .and_then(|v| v.to_u64())
+                .and_then(|t| self.iface_by_token(t))
+                .map(str::to_string);
+            return Some(b);
         }
-        let bound = frame.get(name)?;
-        let owned = self
-            .local_stack
-            .last()
-            .is_some_and(|f| f.contains_key(name))
-            || self
-                .ref_alias_stack
-                .last()
-                .is_some_and(|f| f.contains_key(name));
-        if owned && (bound.is_empty() || self.is_interface_instance(bound)) {
-            Some(self.iface_alias_for(name))
-        } else {
-            None
+        if bound.is_empty() {
+            return Some(None);
         }
+        self.is_interface_instance(bound)
+            .then(|| Some(bound.clone()))
     }
 
     pub(super) fn iface_alias_for(&self, name: &str) -> Option<String> {
-        if let Some(b) = self
-            .local_iface_aliases
-            .last()
-            .filter(|frame| !frame.is_empty())
-            .and_then(|frame| frame.get(name))
+        if let Some(frame) = self.local_vif_frame()
+            && let Some(b) = frame.bindings.get(name)
         {
-            if self
-                .local_iface_aliases
-                .last()
-                .is_some_and(|f| f.contains_key("__xezim_task_vif_frame__"))
+            if frame.is_task_frame
                 && let Some(storage) = self.ref_alias_stack.last().and_then(|m| m.get(name))
             {
                 return self
@@ -4178,11 +4727,11 @@ impl Simulator {
             .module
             .instances
             .iter()
-            .filter(|i| self.module.interfaces.contains(&i.def_name))
+            .filter(|i| self.module.interfaces.contains(i.def_name.as_str()))
             .filter_map(|i| {
                 let rest = i.path.strip_prefix(base)?.strip_prefix('[')?;
                 let idx: i64 = rest.strip_suffix(']')?.parse().ok()?;
-                Some((idx, i.path.clone()))
+                Some((idx, i.path.to_string()))
             })
             .collect();
         if found.is_empty() {
@@ -4200,8 +4749,8 @@ impl Simulator {
             self.module
                 .instances
                 .iter()
-                .filter(|i| self.module.interfaces.contains(&i.def_name))
-                .map(|i| i.path.clone())
+                .filter(|i| self.module.interfaces.contains(i.def_name.as_str()))
+                .map(|i| i.path.to_string())
                 .collect()
         });
         set.contains(path)
@@ -4229,8 +4778,8 @@ impl Simulator {
                 self.module
                     .instances
                     .iter()
-                    .filter(|i| self.module.interfaces.contains(&i.def_name))
-                    .map(|i| (Self::iface_handle_token(&i.path), i.path.clone()))
+                    .filter(|i| self.module.interfaces.contains(i.def_name.as_str()))
+                    .map(|i| (Self::iface_handle_token(&i.path), i.path.to_string()))
                     .collect()
             })
             .get(&token)
@@ -4453,23 +5002,7 @@ impl Simulator {
                 // vif passed through config_db arrived as nothing
                 // (issue #113: the driver's vif stayed null).
                 if let Some(resolved) = self.resolve_type_param_binding(n) {
-                    let explicit_virtual = resolved.trim_start().starts_with("virtual");
-                    let base = resolved
-                        .trim_start_matches("virtual")
-                        .trim()
-                        .split(['#', '.'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if self.module.interfaces.contains(&base) {
-                        // §3.13: a bare type argument that also names a class
-                        // (`registry#(mon)` beside `interface mon`) is the
-                        // class; only `virtual mon` denotes the interface.
-                        return explicit_virtual
-                            || !(self.module.classes.contains_key(&base)
-                                || self.module.covergroups.contains_key(&base));
-                    }
+                    return self.bound_type_is_vif(&resolved);
                 }
                 false
             }

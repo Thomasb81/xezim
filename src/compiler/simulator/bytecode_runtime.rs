@@ -5,6 +5,17 @@ use super::*;
 use crate::{log_eprintln as eprintln, log_println as println};
 
 impl Simulator {
+    pub(in crate::compiler::simulator) fn negate_value(v: &Value) -> Value {
+        let mut r = if v.is_real {
+            // §6.12, §11.4.3: real unary minus flips the sign, including for zero.
+            v.negate()
+        } else {
+            Value::zero(v.width).sub(v).resize(v.width)
+        };
+        r.is_signed = v.is_signed;
+        r
+    }
+
     /// Execute bytecode instructions in isolation (no &mut self).
     /// Returns NBA entries produced. Used for parallel edge block execution.
     pub(super) fn exec_insns_isolated(
@@ -92,7 +103,7 @@ impl Simulator {
                 Insn::Resize(reg, width) => {
                     let r = *reg as usize;
                     if vm_regs[r].width != *width {
-                        let resized = vm_regs[r].resize(*width);
+                        let resized = vm_regs[r].resize_for_assign(*width);
                         vm_regs[r] = resized;
                     }
                 }
@@ -208,10 +219,7 @@ impl Simulator {
                     vm_regs[*d as usize] = vm_regs[*s as usize].logic_not();
                 }
                 Insn::Negate(d, s) => {
-                    let w = vm_regs[*s as usize].width;
-                    let mut r = Value::zero(w).sub(&vm_regs[*s as usize]).resize(w);
-                    r.is_signed = vm_regs[*s as usize].is_signed;
-                    vm_regs[*d as usize] = r;
+                    vm_regs[*d as usize] = Self::negate_value(&vm_regs[*s as usize]);
                 }
                 Insn::ReduceAnd(d, s) => {
                     vm_regs[*d as usize] = vm_regs[*s as usize].reduce_and();
@@ -406,22 +414,10 @@ impl Simulator {
                             vm_regs[*else_r as usize] = vm_regs[*else_r as usize].resize(tw);
                         }
                     }
-                    let v = if vm_regs[*cond as usize].has_unknown() {
-                        let t = &vm_regs[*then_r as usize];
-                        let e = &vm_regs[*else_r as usize];
-                        // §11.3.1: a real result can't hold X, so bit-merging the
-                        // branches reads their IEEE-754 bits as garbage (a real
-                        // 1000.0 came out as 4.65e18). Return a defined real value
-                        // (x condition → the else/false branch) instead.
-                        if t.is_real || e.is_real {
-                            e.clone()
-                        } else {
-                            t.merge_unknown(e)
-                        }
-                    } else if vm_regs[*cond as usize].is_true() {
-                        vm_regs[*then_r as usize].clone()
-                    } else {
-                        vm_regs[*else_r as usize].clone()
+                    let v = match vm_regs[*cond as usize].is_nonzero() {
+                        Some(true) => vm_regs[*then_r as usize].clone(),
+                        Some(false) => vm_regs[*else_r as usize].clone(),
+                        None => vm_regs[*then_r as usize].merge_unknown(&vm_regs[*else_r as usize]),
                     };
                     vm_regs[*dest as usize] = v;
                 }
@@ -732,7 +728,7 @@ impl Simulator {
                     // value's `is_fill` verbatim).
                     let sv = &vm_regs[*s as usize];
                     vm_regs[*d as usize] = if sv.width != *w {
-                        sv.resize(*w)
+                        sv.resize_for_assign(*w)
                     } else {
                         sv.clone()
                     };
@@ -775,6 +771,7 @@ impl Simulator {
                     vm_regs[*reg as usize].is_signed = false;
                 }
                 Insn::DropXz(reg) => drop_xz(&mut vm_regs[*reg as usize]),
+                Insn::RealToInt(reg) => real_to_int_reg(&mut vm_regs[*reg as usize]),
                 Insn::Pow(d, l, r) => {
                     vm_regs[*d as usize] = vm_regs[*l as usize].power(&vm_regs[*r as usize]);
                 }
@@ -782,6 +779,7 @@ impl Simulator {
                 Insn::StmtFallback(..)
                 | Insn::EvalExprFallback(..)
                 | Insn::LoadDynElem(..)
+                | Insn::QueuePop(..)
                 | Insn::BlockingAssign(..)
                 | Insn::BlockingAssignString(..)
                 | Insn::BlockingAssignRange(..)
@@ -824,6 +822,7 @@ impl Simulator {
         view: &mut [Value],
         signal_widths: &[u32],
         signal_signed: &[bool],
+        shortreal_signals: &HashSet<usize>,
         signal_name_to_id: &NameMap,
         array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
         vm_regs: &mut Vec<Value>,
@@ -913,7 +912,7 @@ impl Simulator {
                 Insn::Resize(reg, width) => {
                     let r = *reg as usize;
                     if vm_regs[r].width != *width {
-                        let resized = vm_regs[r].resize(*width);
+                        let resized = vm_regs[r].resize_for_assign(*width);
                         vm_regs[r] = resized;
                     }
                 }
@@ -1029,10 +1028,7 @@ impl Simulator {
                     vm_regs[*d as usize] = vm_regs[*s as usize].logic_not();
                 }
                 Insn::Negate(d, s) => {
-                    let w = vm_regs[*s as usize].width;
-                    let mut r = Value::zero(w).sub(&vm_regs[*s as usize]).resize(w);
-                    r.is_signed = vm_regs[*s as usize].is_signed;
-                    vm_regs[*d as usize] = r;
+                    vm_regs[*d as usize] = Self::negate_value(&vm_regs[*s as usize]);
                 }
                 Insn::ReduceAnd(d, s) => {
                     vm_regs[*d as usize] = vm_regs[*s as usize].reduce_and();
@@ -1213,22 +1209,10 @@ impl Simulator {
                             vm_regs[*else_r as usize] = vm_regs[*else_r as usize].resize(tw);
                         }
                     }
-                    let v = if vm_regs[*cond as usize].has_unknown() {
-                        let t = &vm_regs[*then_r as usize];
-                        let e = &vm_regs[*else_r as usize];
-                        // §11.3.1: a real result can't hold X, so bit-merging the
-                        // branches reads their IEEE-754 bits as garbage (a real
-                        // 1000.0 came out as 4.65e18). Return a defined real value
-                        // (x condition → the else/false branch) instead.
-                        if t.is_real || e.is_real {
-                            e.clone()
-                        } else {
-                            t.merge_unknown(e)
-                        }
-                    } else if vm_regs[*cond as usize].is_true() {
-                        vm_regs[*then_r as usize].clone()
-                    } else {
-                        vm_regs[*else_r as usize].clone()
+                    let v = match vm_regs[*cond as usize].is_nonzero() {
+                        Some(true) => vm_regs[*then_r as usize].clone(),
+                        Some(false) => vm_regs[*else_r as usize].clone(),
+                        None => vm_regs[*then_r as usize].merge_unknown(&vm_regs[*else_r as usize]),
                     };
                     vm_regs[*dest as usize] = v;
                 }
@@ -1291,7 +1275,7 @@ impl Simulator {
                     // value's `is_fill` verbatim).
                     let sv = &vm_regs[*s as usize];
                     vm_regs[*d as usize] = if sv.width != *w {
-                        sv.resize(*w)
+                        sv.resize_for_assign(*w)
                     } else {
                         sv.clone()
                     };
@@ -1334,6 +1318,7 @@ impl Simulator {
                     vm_regs[*reg as usize].is_signed = false;
                 }
                 Insn::DropXz(reg) => drop_xz(&mut vm_regs[*reg as usize]),
+                Insn::RealToInt(reg) => real_to_int_reg(&mut vm_regs[*reg as usize]),
                 Insn::Pow(d, l, r) => {
                     vm_regs[*d as usize] = vm_regs[*l as usize].power(&vm_regs[*r as usize]);
                 }
@@ -1391,6 +1376,13 @@ impl Simulator {
                     // (the source of the 522 is_signed repr_diffs).
                     let id = *sig_id;
                     let w = *width;
+                    if view[id].is_real && shortreal_signals.contains(&id) {
+                        let mut val = Value::from_f64(vm_regs[*val_reg as usize].to_f64() as f32 as f64);
+                        val.is_signed = signal_signed[id];
+                        comb_write_full!(id, val);
+                        pc += 1;
+                        continue;
+                    }
                     let mut handled = false;
                     if w > 0 && w <= 64 && signal_widths[id] == w {
                         let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -1526,7 +1518,12 @@ impl Simulator {
                             unsupported = true;
                             break;
                         }
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        let rhs = &vm_regs[*val_reg as usize];
+                        let val = if shortreal_signals.contains(&eid) {
+                            Value::from_f64(rhs.to_f64() as f32 as f64)
+                        } else {
+                            rhs.resize(*width)
+                        };
                         comb_write_full!(eid, val);
                     }
                 }
@@ -1714,6 +1711,7 @@ impl Simulator {
                 | Insn::StmtFallback(..)
                 | Insn::EvalExprFallback(..)
                 | Insn::LoadDynElem(..)
+                | Insn::QueuePop(..)
                 | Insn::CovHit(..) => {
                     unsupported = true;
                 }
@@ -2012,7 +2010,13 @@ impl Simulator {
                 }
             }
         }
-        // P5: X-free edge bodies run on u64 words. NBA queue semantics are
+        // Try the two-state arena after tracing, scope setup, and native dispatch.
+        if let Some(h) = self.ts_edge_hdr.get(block_idx).copied()
+            && h.kind() != 0
+        {
+            return self.ts_guard_and_exec_edge_arena(block_idx, h);
+        }
+        // X-free edge bodies run on u64 words. NBA queue semantics are
         // preserved by StoreNba; blocking stores record §9.2 edge writes
         // through after_signal_write. The resolved slot is checked FIRST so
         // non-lowerable blocks pay one enum test; only the initial lowering
@@ -2039,6 +2043,9 @@ impl Simulator {
                         self.ts_edge_abortn[block_idx].saturating_add(1);
                     if self.ts_edge_abortn[block_idx] >= TS_ABORT_DEMOTE {
                         self.ts_edge[block_idx] = TsSlot::No;
+                        if let Some(h) = self.ts_edge_hdr.get_mut(block_idx) {
+                            h.len_kind = 0;
+                        }
                     }
                 }
             }
@@ -2058,6 +2065,10 @@ impl Simulator {
             }
         }
         // Interpreter path.
+        self.exec_bytecode_interp(block_idx)
+    }
+
+    pub(super) fn exec_bytecode_interp(&mut self, block_idx: usize) -> bool {
         if !self.ts_sleep.is_empty() {
             if let Some(c) = self.ts_asleep_edge.get_mut(block_idx) {
                 if *c != 0 {
@@ -2202,7 +2213,7 @@ impl Simulator {
                 // compiler bound to `P::name` names it outright; any other
                 // callee runs in its declaring scope.
                 let pkg = match &fd {
-                    Some(fd) => self.free_call_pkg(&fname.0, &fd.name.name.name),
+                    Some(fd) => self.free_call_pkg(&fname.0, fd),
                     None => None,
                 };
                 // Fast dispatch when this callee has a compiled block
@@ -2415,7 +2426,7 @@ impl Simulator {
                 let n = *n_args as usize;
                 // Value-const actuals + row-2 write-back temps (the
                 // builtin arms read/eval them through the ordinary
-                // expression paths — §7.10.2.3 queue append, §15.5.5
+                // expression paths — §7.10.1 queue append, §15.5.5
                 // event keys, string keys — all carried).
                 let callee_class = self
                     .heap
@@ -2631,14 +2642,9 @@ impl Simulator {
                     let key = self.assoc_key_str(&an, &idx_val);
                     // class-perf: pre-sized manual renderer, as in `LoadCollElem`.
                     let elem_name = Self::name_with_key(&an, &key);
-                    // Keep the established queue-unpack growth behavior in
-                    // sync with the AST path.
                     let is_assoc = self.is_associative_array(&an);
-                    if !is_assoc {
-                        let kval = idx_val.to_i64().unwrap_or(0);
-                        if kval >= 0 && kval as u64 >= self.get_queue_size(&an) {
-                            self.set_queue_size(&an, kval as u64 + 1);
-                        }
+                    if !is_assoc && self.prepare_sequence_write(&an, &idx_val).is_none() {
+                        return 1;
                     }
                     // §10.7: fit to the DECLARED element width when one
                     // was recorded; otherwise store as-is.
@@ -3186,13 +3192,22 @@ impl Simulator {
                         } else {
                             vr.inline_bits()
                         };
-                        match bits.and_then(|(v, x)| vm_resize_bits(v, x, cw, sg, w)) {
+                        // §11.8.3: widening a signed four-state value copies
+                        // its sign on both planes, including an x or z MSB.
+                        let resized = bits.and_then(|(v, x)| {
+                            if sg && w > cw && cw > 0 && x & (1u64 << (cw - 1)) != 0 {
+                                None
+                            } else {
+                                vm_resize_bits(v, x, cw, sg, w)
+                            }
+                        });
+                        match resized {
                             Some((nv, nx)) => {
                                 vr.set_inline_bits(nv, nx);
                                 vr.width = w;
                             }
                             None => {
-                                let resized = self.vm_regs[r].resize(w);
+                                let resized = self.vm_regs[r].resize_for_assign(w);
                                 self.vm_regs[r] = resized;
                             }
                         }
@@ -3406,10 +3421,7 @@ impl Simulator {
                     }
                 }
                 Insn::Negate(d, s) => {
-                    let w = self.vm_regs[*s as usize].width;
-                    let mut r = Value::zero(w).sub(&self.vm_regs[*s as usize]).resize(w);
-                    r.is_signed = self.vm_regs[*s as usize].is_signed;
-                    self.vm_regs[*d as usize] = r;
+                    self.vm_regs[*d as usize] = Self::negate_value(&self.vm_regs[*s as usize]);
                 }
                 Insn::ReduceAnd(d, s) => {
                     self.vm_regs[*d as usize] = self.vm_regs[*s as usize].reduce_and();
@@ -3634,7 +3646,7 @@ impl Simulator {
                     // skip preserves `is_fill` verbatim).
                     let sv = &self.vm_regs[*s as usize];
                     let nv = if sv.width != *w {
-                        sv.resize(*w)
+                        sv.resize_for_assign(*w)
                     } else {
                         sv.clone()
                     };
@@ -3750,22 +3762,10 @@ impl Simulator {
                                 self.vm_regs[*else_r as usize].resize(tw);
                         }
                     }
-                    let v = if self.vm_regs[*cond as usize].has_unknown() {
-                        let t = self.vm_regs[*then_r as usize].clone();
-                        let e = self.vm_regs[*else_r as usize].clone();
-                        // §11.3.1: a real result can't hold X — bit-merging the
-                        // branches would read their IEEE-754 bits as garbage.
-                        // Return a defined real value (else branch) when either
-                        // branch is real.
-                        if t.is_real || e.is_real {
-                            e
-                        } else {
-                            t.merge_unknown(&e)
-                        }
-                    } else if self.vm_regs[*cond as usize].is_true() {
-                        self.vm_regs[*then_r as usize].clone()
-                    } else {
-                        self.vm_regs[*else_r as usize].clone()
+                    let v = match self.vm_regs[*cond as usize].is_nonzero() {
+                        Some(true) => self.vm_regs[*then_r as usize].clone(),
+                        Some(false) => self.vm_regs[*else_r as usize].clone(),
+                        None => self.vm_regs[*then_r as usize].merge_unknown(&self.vm_regs[*else_r as usize]),
                     };
                     self.vm_regs[*dest as usize] = v;
                 }
@@ -4113,6 +4113,12 @@ impl Simulator {
                     let v = self.load_dyn_elem(op, *idx_reg);
                     self.vm_regs[*dest as usize] = v;
                 }
+                Insn::QueuePop(dest, queue, front) => {
+                    let method = if *front { "pop_front" } else { "pop_back" };
+                    self.vm_regs[*dest as usize] = self
+                        .eval_builtin_method(&queue.0, method, &[])
+                        .unwrap_or_else(|| Value::zero(32));
+                }
                 Insn::EvalExprFallback(payload, r, ctxw) => {
                     // Expression-level AST escape hatch: interpret one
                     // sub-expression; the rest of the statement stays
@@ -4272,7 +4278,11 @@ impl Simulator {
                     if let Some(idx) = dyn_bit_index(&self.vm_regs[*idx_reg as usize]) {
                         let bit = self.vm_regs[*val_reg as usize].get_bit(0);
                         let id = *sig_id;
-                        if idx < self.signal_widths[id] as usize {
+                        // §10.6.2: a forced signal keeps its forced value
+                        // (this writes the table directly, past `write_sig!`).
+                        let forced = !self.forced_signals.is_empty()
+                            && self.forced_signals.contains_key(&id);
+                        if !forced && idx < self.signal_widths[id] as usize {
                             let cur = self.signal_table[id].get_bit(idx);
                             if cur != bit {
                                 self.signal_table[id].set_bit(idx, bit);
@@ -4298,6 +4308,15 @@ impl Simulator {
                     let sig_w = self.signal_widths[id];
                     let high_eff = high.min(sig_w.saturating_sub(1));
                     if oob_write_discard(high as i64, low as i64, sig_w) {
+                        pc += 1;
+                        continue;
+                    }
+                    // §10.6.2: a forced signal keeps its forced value. The
+                    // whole-signal branch below drops the write in
+                    // `write_sig!`; the partial ones write the table
+                    // directly, so check here (one branch when nothing is
+                    // forced, as in `write_sig!`).
+                    if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
                         pc += 1;
                         continue;
                     }
@@ -4394,6 +4413,12 @@ impl Simulator {
                         self.vm_regs[*val_reg as usize].resize(w)
                     };
                     let id = *sig_id;
+                    // §10.6.2: a forced signal keeps its forced value, as in
+                    // `BlockingAssignRange`.
+                    if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+                        pc += 1;
+                        continue;
+                    }
                     let sig_w = self.signal_widths[id];
                     let high_eff = high.min(sig_w.saturating_sub(1));
                     let copy_count = high_eff.saturating_add(1).saturating_sub(low) as usize;
@@ -4856,6 +4881,7 @@ impl Simulator {
                     self.vm_regs[*reg as usize].is_signed = false;
                 }
                 Insn::DropXz(reg) => drop_xz(&mut self.vm_regs[*reg as usize]),
+                Insn::RealToInt(reg) => real_to_int_reg(&mut self.vm_regs[*reg as usize]),
                 Insn::Pow(d, l, r) => {
                     self.vm_regs[*d as usize] =
                         self.vm_regs[*l as usize].power(&self.vm_regs[*r as usize]);

@@ -43,7 +43,23 @@ impl Simulator {
         // §13.4/§23.6: only called declarations materialize a private body.
         // This cache has one lexical name, so memoized widths and resolved
         // signals can be enabled without contaminating shared elaboration ASTs.
-        fd.items = crate::ast::cache::with_fresh_scope_caches(|| fd.items.to_vec()).into();
+        fd.items = crate::ast::cache::with_fresh_scope_caches(|| {
+            let mut items = match self.module.materialize_function_body(name, &fd) {
+                Some(mat) => mat.into_vec(),
+                None => fd.items.to_vec(),
+            };
+            if self.module.deferred_function_bodies.contains_key(name)
+                && !self.module.packages.is_empty()
+            {
+                let pkgs: std::collections::HashSet<String> =
+                    self.module.packages.iter().cloned().collect();
+                items = items
+                    .iter()
+                    .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
+                    .collect();
+            }
+            items.into()
+        });
         let rc = std::rc::Rc::new(fd);
         self.fn_decl_cache.insert(name.to_string(), rc.clone());
         Some(rc)
@@ -79,7 +95,23 @@ impl Simulator {
             return Some(rc.clone());
         }
         let mut td = self.module.tasks.get(name)?.clone();
-        td.items = crate::ast::cache::with_fresh_scope_caches(|| td.items.to_vec()).into();
+        td.items = crate::ast::cache::with_fresh_scope_caches(|| {
+            let mut items = match self.module.materialize_task_body(name, &td) {
+                Some(mat) => mat.into_vec(),
+                None => td.items.to_vec(),
+            };
+            if self.module.deferred_task_bodies.contains_key(name)
+                && !self.module.packages.is_empty()
+            {
+                let pkgs: std::collections::HashSet<String> =
+                    self.module.packages.iter().cloned().collect();
+                items = items
+                    .iter()
+                    .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
+                    .collect();
+            }
+            items.into()
+        });
         let rc = std::rc::Rc::new(td);
         self.task_decl_cache.insert(name.to_string(), rc.clone());
         Some(rc)
@@ -149,8 +181,7 @@ impl Simulator {
         fd: &FunctionDeclaration,
         args: &[Expression],
     ) -> Value {
-        self.signals.remove("__vif_return__");
-        self.vif_return_pending = false;
+        self.pending_vif_return = None;
         // §26.3: the package this body belongs to. Taken before anything else
         // runs, so a call appearing in an argument (evaluated below, in the
         // CALLER's scope) cannot pick it up. A scoped `pkg::f()` dispatch names
@@ -159,7 +190,7 @@ impl Simulator {
         let pkg_scope = self
             .pending_pkg_scope
             .take()
-            .or_else(|| self.module.func_decl_scope.get(&fd.name.name.name).cloned());
+            .or_else(|| self.subroutine_decl_scope(&fd.name.name.name, fd.span, false));
         let normalized = Self::normalize_call_args(&fd.ports, args);
         let supplied = normalized
             .as_ref()
@@ -184,18 +215,21 @@ impl Simulator {
             );
             if let Some(ew) = self.ast_decl_elem_width(&port.data_type) {
                 if ew > 0 && w > ew && w % ew == 0 {
-                    self.module
-                        .packed_signal_elem_widths
-                        .insert(port.name.name.clone(), ew);
+                    class_metadata!(
+                        self.module.packed_signal_elem_widths,
+                        insert(port.name.name.clone(), ew)
+                    );
                 } else {
-                    self.module
-                        .packed_signal_elem_widths
-                        .remove(&port.name.name);
+                    class_metadata!(
+                        self.module.packed_signal_elem_widths,
+                        remove(&port.name.name)
+                    );
                 }
             } else {
-                self.module
-                    .packed_signal_elem_widths
-                    .remove(&port.name.name);
+                class_metadata!(
+                    self.module.packed_signal_elem_widths,
+                    remove(&port.name.name)
+                );
             }
         }
         {
@@ -207,14 +241,15 @@ impl Simulator {
             let rname = &fd.name.name.name;
             if let Some(ew) = self.ast_decl_elem_width(&fd.return_type) {
                 if ew > 0 && rw > ew && rw % ew == 0 {
-                    self.module
-                        .packed_signal_elem_widths
-                        .insert(rname.clone(), ew);
+                    class_metadata!(
+                        self.module.packed_signal_elem_widths,
+                        insert(rname.clone(), ew)
+                    );
                 } else {
-                    self.module.packed_signal_elem_widths.remove(rname);
+                    class_metadata!(self.module.packed_signal_elem_widths, remove(rname));
                 }
             } else {
-                self.module.packed_signal_elem_widths.remove(rname);
+                class_metadata!(self.module.packed_signal_elem_widths, remove(rname));
             }
         }
         let args: &[Expression] = normalized.as_deref().unwrap_or(args);
@@ -255,31 +290,6 @@ impl Simulator {
         // return (e.g. `get_int_arg_value(string s, ref int val)`).
         let mut output_bindings: Vec<(String, Expression)> = Vec::new();
         let mut default_output_bindings = Vec::new();
-        // §25.9 via the __vif_local__ convention: a virtual-interface ACTUAL
-        // records its interface under the formal's name (cleared otherwise so
-        // a stale same-named formal from an earlier call can't leak).
-        // Only a formal whose declared type can name an interface (`virtual
-        // x_if v`, or a typedef that may resolve to one) can carry a vif;
-        // an `int`/`bit`/`string` formal never had a key to set or clear, so
-        // the per-port format + resolve + hash was pure overhead on every
-        // call of every function.
-        let vif_formals: Vec<(&str, Option<&Expression>)> = fd
-            .ports
-            .iter()
-            .enumerate()
-            .filter(|(_, port)| Self::formal_may_carry_vif(&port.data_type))
-            .map(|(i, port)| {
-                (
-                    port.name.name.as_str(),
-                    args.get(i).filter(|_| arg_supplied(i)),
-                )
-            })
-            .collect();
-        let vif_saved = if vif_formals.is_empty() {
-            Vec::new()
-        } else {
-            self.vif_formals_enter(&vif_formals)
-        };
         let mut array_writebacks: Vec<(String, String, i64, i64)> = Vec::new();
         let mut array_inputs: Vec<(String, String, i64, i64)> = Vec::new();
         let mut assoc_params: Vec<(String, String, bool, Option<bool>)> = Vec::new();
@@ -289,6 +299,10 @@ impl Simulator {
         // path — collect their `(local_key, caller_lvalue)` pairs to copy
         // each member back to the caller's actual on return.
         let struct_output_writebacks: Vec<(String, Expression)> = Vec::new();
+        // §8.6: class methods have automatic lifetime.
+        let static_fn = !matches!(fd.lifetime, Some(crate::ast::types::Lifetime::Automatic))
+            && self.module.functions.contains_key(&fd.name.name.name);
+        let mut static_outputs = Vec::new();
         for (i, port) in fd.ports.iter().enumerate() {
             let is_out = matches!(
                 port.direction,
@@ -368,6 +382,7 @@ impl Simulator {
                 if let Some((store, caller)) = self.bind_queue_param(
                     &port.name.name,
                     &eff_dims,
+                    port.dimensions.is_empty(),
                     actual,
                     &port.data_type,
                     port.direction,
@@ -417,7 +432,41 @@ impl Simulator {
                     }
                 }
             }
-            let mut val = if arg_supplied(i) {
+            let mut val = if port.direction == PortDirection::Output {
+                let default = if self.port_class_ref(port).is_some()
+                    || self.is_virtual_iface_type(&port.data_type)
+                {
+                    Value::zero(32)
+                } else {
+                    let width = super::elaborate::resolve_type_width(
+                        &port.data_type,
+                        Some(&self.module.parameters),
+                        Some(&self.module.typedefs),
+                    );
+                    self.formal_type_default(&port.data_type, width.max(1))
+                };
+                // §13.4.2: all invocations of a static function share the
+                // formal, including writes made before a recursive call.
+                if static_fn && !self.is_virtual_iface_type(&port.data_type) {
+                    let (func, name) = (&fd.name.name.name, &port.name.name);
+                    let key = match self.subroutine_decl_scope(func, fd.span, false) {
+                        Some(pkg) => format!("{pkg}::{func}::{name}"),
+                        None => format!("{func}::{name}"),
+                    };
+                    self.static_local_first[name.as_bytes()[0] as usize] = true;
+                    self.static_local_names.insert(name.clone());
+                    self.static_local_keys.insert(key.clone());
+                    let value = self
+                        .static_local_vars
+                        .entry(key.clone())
+                        .or_insert(default)
+                        .clone();
+                    static_outputs.push((name.clone(), key));
+                    value
+                } else {
+                    default
+                }
+            } else if arg_supplied(i) {
                 // §11.6.1/§11.8.2: the ACTUAL is context-determined by this
                 // formal's declared width (see `actual_ctx_shape`), so
                 // `fwide9(x + y)` over 8-bit x, y adds at 9 bits. `fit_scalar_-
@@ -426,7 +475,7 @@ impl Simulator {
                 // already dropped.
                 let value = match self.formal_pattern_value(port, &args[i]) {
                     Some(v) => v,
-                    None => match self.actual_context_width(port) {
+                    None => match self.free_actual_context_width(port) {
                         Some(w) => self.eval_expr_ctx(&args[i], w),
                         None => self.eval_expr(&args[i]),
                     },
@@ -464,8 +513,10 @@ impl Simulator {
                     frame_types
                         .0
                         .insert(port.name.name.clone(), type_name.clone());
-                    self.var_class_types
-                        .insert(port.name.name.clone(), type_name);
+                    class_metadata!(
+                        self.var_class_types,
+                        insert(port.name.name.clone(), type_name)
+                    );
                     self.note_formal_type_args(&port.name.name, type_args);
                 } else if self.module.enum_members.contains_key(&type_name)
                     || self.module.typedefs.contains_key(&type_name)
@@ -473,8 +524,10 @@ impl Simulator {
                     frame_types
                         .1
                         .insert(port.name.name.clone(), type_name.clone());
-                    self.var_typedef_types
-                        .insert(port.name.name.clone(), type_name);
+                    class_metadata!(
+                        self.var_typedef_types,
+                        insert(port.name.name.clone(), type_name)
+                    );
                 } else if let Some(concrete) = self.resolve_type_param_binding(&type_name) {
                     // The formal is typed with a class TYPE PARAMETER
                     // (`IMP imp` inside a parameterized class, e.g. the
@@ -500,8 +553,10 @@ impl Simulator {
                         frame_types
                             .0
                             .insert(port.name.name.clone(), concrete.clone());
-                        self.var_class_types
-                            .insert(port.name.name.clone(), concrete);
+                        class_metadata!(
+                            self.var_class_types,
+                            insert(port.name.name.clone(), concrete)
+                        );
                     }
                 }
             }
@@ -556,15 +611,15 @@ impl Simulator {
             ),
         };
         if ret_signed {
-            self.signed_signals.insert(ret_name.clone());
+            class_metadata!(self.signed_signals, insert(ret_name.clone()));
         } else {
-            self.signed_signals.remove(&ret_name);
+            class_metadata!(self.signed_signals, remove(&ret_name));
         }
         // §13.4.1: the return variable is a VARIABLE of the return type — its
         // initial value is the type default: x for a 4-state type, 0 for a
         // 2-state one. An empty `function integer y(); endfunction` returns
         // 'bx (ivtest br_gh337); seeding zero unconditionally masked that.
-        let mut ret_init = if super::elaborate::is_type_real(&fd.return_type) {
+        let mut ret_init = if self.dt_is_real(&fd.return_type) {
             Value::from_f64(0.0)
         } else if match &ret_tp {
             Some((_, c)) => self.concrete_type_two_state(c),
@@ -612,12 +667,12 @@ impl Simulator {
             // also key the typedef width table).
             if self.module.classes.contains_key(&type_name) {
                 frame_types.0.insert(ret_name.clone(), type_name.clone());
-                self.var_class_types.insert(ret_name.clone(), type_name);
+                class_metadata!(self.var_class_types, insert(ret_name.clone(), type_name));
             } else if self.module.enum_members.contains_key(&type_name)
                 || self.module.typedefs.contains_key(&type_name)
             {
                 frame_types.1.insert(ret_name.clone(), type_name.clone());
-                self.var_typedef_types.insert(ret_name.clone(), type_name);
+                class_metadata!(self.var_typedef_types, insert(ret_name.clone(), type_name));
             }
         }
         // Mark string-typed return var / params for character indexing.
@@ -645,13 +700,13 @@ impl Simulator {
             }
         }
         if Self::is_string_data_type(&fd.return_type) {
-            if self.string_signals.insert(ret_name.clone()) {
+            if class_metadata!(self.string_signals, insert(ret_name.clone())) {
                 frame_string_signals.push(ret_name.clone());
             }
         }
         for port in fd.ports.iter() {
             if Self::is_string_data_type(&port.data_type) {
-                if self.string_signals.insert(port.name.name.clone()) {
+                if class_metadata!(self.string_signals, insert(port.name.name.clone())) {
                     frame_string_signals.push(port.name.name.clone());
                 }
             }
@@ -666,24 +721,38 @@ impl Simulator {
             // so a virtual-interface formal with a default still aliases the
             // interface the default names (a supplied actual wins; the default
             // only fills an omitted slot).
-            let arg = args
-                .get(i)
-                .filter(|_| arg_supplied(i))
-                .or(port.default.as_ref());
-            if arg.is_some() {
-                if let Some((f, b)) =
-                    self.vif_formal_alias(port, args.get(i).filter(|_| arg_supplied(i)), &locals)
-                {
-                    iface_alias_frame.insert(f, b);
-                }
+            let supplied_arg = args.get(i).filter(|_| arg_supplied(i));
+            if let Some((f, b)) = self.vif_formal_alias(port, supplied_arg, &locals) {
+                iface_alias_frame.insert(f, b);
+            } else if !self.vif_collection_formal(port)
+                && !matches!(port.direction, PortDirection::Output)
+                && Self::formal_may_carry_vif(&port.data_type)
+                && matches!(
+                    self.typedef_chain_scoped(&port.data_type),
+                    DataType::TypeReference { .. } | DataType::Implicit { .. }
+                )
+                && self.port_class_ref(port).is_none()
+                && let Some(actual) = supplied_arg
+                && let Some(bound) = self.resolve_vif_rhs_name_strict(actual)
+            {
+                iface_alias_frame.insert(port.name.name.clone(), bound);
             }
         }
-        if !iface_alias_frame.is_empty() {
+        let vif_frame = if iface_alias_frame.is_empty() {
+            None
+        } else {
             self.consume_vif_argument_return();
-        }
-        self.local_iface_aliases.push(iface_alias_frame);
+            Some(Box::new(VifAliasFrame {
+                is_task_frame: false,
+                bindings: iface_alias_frame,
+            }))
+        };
+        self.local_iface_aliases.push(vif_frame);
         self.commit_formal_dyn(formal_dyn);
         self.push_local_frame_typed(locals, frame_types);
+        // §6.21, §13.4.2: the caller's task lifetime governs the actuals,
+        // but the function's declarations belong to its own activation.
+        let caller_static_task = self.current_static_task.take();
         self.open_decl_shadow_frame();
         for port in &fd.ports {
             if let DataType::TypeReference {
@@ -794,7 +863,8 @@ impl Simulator {
         let saved_m_scope_fn = std::mem::replace(&mut self.m_scope_stack, m_fn_entry);
         // §6.21: open a static-local sync frame keyed by this subroutine name.
         let sync_name = self.sync_frame_name(&fd.name.name.name);
-        self.static_local_syncs.push((sync_name, Vec::new()));
+        let has_live_outputs = !static_outputs.is_empty();
+        self.static_local_syncs.push((sync_name, static_outputs));
         // class-perf free-function tier: a package/module-scope function may
         // run as bytecode exactly like a class method. `this` is null here
         // (pushed above), mirroring the interpreter's frame; the plan is
@@ -804,7 +874,8 @@ impl Simulator {
         // degrades to the free-function rules. A compiled body hands its
         // result over as `return_value` and the epilogue below runs
         // unchanged, exactly as after an interpreted `return`.
-        let compiled = if compiled_methods_enabled() {
+        // Register-backed formals cannot expose writes during a recursive call.
+        let compiled = if !has_live_outputs && compiled_methods_enabled() {
             self.try_run_compiled_free_function(fd, pkg_scope.as_deref())
         } else {
             None
@@ -850,19 +921,27 @@ impl Simulator {
         // at entry), so this frame's non-string locals can't leak a `remove`.
         self.close_decl_shadow_frame();
         for n in &frame_string_signals {
-            self.string_signals.remove(n);
+            class_metadata!(self.string_signals, remove(n));
         }
         if let Some(removed) = self.string_signals_removed.pop() {
             for n in removed {
-                self.string_signals.insert(n);
+                class_metadata!(self.string_signals, insert(n));
+            }
+        }
+        for (name, _) in output_bindings.iter().chain(&default_output_bindings) {
+            if self.static_local_names.contains(name)
+                && let Some(key) = self.static_local_key_for(name)
+            {
+                self.static_cell_sync(name, &key, false);
             }
         }
         self.sync_static_locals();
+        self.current_static_task = caller_static_task;
         *self.name_resolve_hint.borrow_mut() = saved_body_hint;
         *self.activation_scope.borrow_mut() = saved_body_activation;
         self.current_scope = saved_body_scope;
         self.apply_default_formal_outputs(&default_output_bindings);
-        let vif_alias_ended = self.local_iface_aliases.pop().unwrap_or_default();
+        let vif_alias_ended = self.local_iface_aliases.pop().flatten();
         self.func_call_stack.pop();
         self.fn_ret_collection_stack.pop();
         self.fn_ret_assoc_stack.pop();
@@ -924,8 +1003,8 @@ impl Simulator {
                 Some(&self.module.parameters),
                 Some(&self.module.typedefs),
             );
-            if w > 0 && w != result.width {
-                result = result.resize(w);
+            if w > 0 && (w != result.width || result.is_fill) {
+                result = result.resize_for_assign(w);
             }
             // §13.4.1, §6.18: the result has the return type's sign, through
             // a typedef too.
@@ -987,19 +1066,13 @@ impl Simulator {
         // A vif binding an out/inout formal ended with propagates to the
         // caller's actual — instance prop or another plain name — whatever
         // the actual held on entry.
-        let vif_ended = if vif_saved.is_empty() {
-            HashMap::default()
-        } else {
-            let outs: Vec<&str> = writebacks.iter().map(|(pn, _, _)| pn.as_str()).collect();
-            self.vif_formals_exit(vif_saved, &vif_formals, &outs)
-        };
         for (pn, v, caller) in writebacks {
             self.vif_writeback(
                 &caller,
                 &v,
                 vif_alias_ended
-                    .get(&pn)
-                    .or_else(|| vif_ended.get(&pn))
+                    .as_deref()
+                    .and_then(|f| f.bindings.get(&pn))
                     .map(String::as_str),
             );
         }
@@ -1025,10 +1098,10 @@ impl Simulator {
                 // `module.associative_arrays` entry wrong).
                 match prior {
                     Some(v) => {
-                        self.module.associative_arrays.insert(param.clone(), v);
+                        class_metadata!(self.module.associative_arrays, insert(param.clone(), v));
                     }
                     None => {
-                        self.module.associative_arrays.remove(&param);
+                        class_metadata!(self.module.associative_arrays, remove(&param));
                     }
                 }
                 continue;
@@ -1049,6 +1122,29 @@ impl Simulator {
         result
     }
 
+    /// §26.3: the scope a bare-named subroutine body runs in: the package a
+    /// design unit imports it from, else the package whose qualified entry is
+    /// this very body, so one reached only from another package's code still
+    /// runs in its own package.
+    pub(super) fn subroutine_decl_scope(
+        &self,
+        name: &str,
+        span: crate::ast::Span,
+        task: bool,
+    ) -> Option<String> {
+        if let Some(scope) = self.module.func_decl_scope.get(name) {
+            return Some(scope.clone());
+        }
+        let pkg = self.module.pkg_subr_owner.get(name)?;
+        let key = format!("{pkg}::{name}");
+        let declared = if task {
+            self.module.tasks.get(&key).map(|t| t.span)
+        } else {
+            self.module.functions.get(&key).map(|f| f.span)
+        };
+        (declared == Some(span)).then(|| pkg.clone())
+    }
+
     /// Execute a module-level task call with arguments.
     pub(super) fn exec_task_call(&mut self, td: &TaskDeclaration, args: &[Expression]) {
         // §26.3: the package this body belongs to — see `exec_function_call`.
@@ -1057,7 +1153,7 @@ impl Simulator {
         let pkg_scope = self
             .pending_pkg_scope
             .take()
-            .or_else(|| self.module.func_decl_scope.get(&td.name.name.name).cloned());
+            .or_else(|| self.subroutine_decl_scope(&td.name.name.name, td.span, true));
         let mut cleanup = self.bind_task_frame(td, args, None);
         self.enter_free_task_scope(td, &mut cleanup);
         self.open_decl_shadow_frame();
@@ -1122,8 +1218,16 @@ impl Simulator {
     pub(super) fn unwind_task_frame(&mut self, mut c: TaskCleanup) {
         // §13.5.2: the aliased leaves of a `ref` struct formal.
         self.ref_frame_flush();
-        // §13.5.3: a default may name an earlier formal; update it before
-        // capturing supplied outputs or popping the declaration's scope.
+        // A suspended call can resume after another activation updated the
+        // same static output. Copy the current cell back into its frame.
+        for (name, _) in c.output_bindings.iter().chain(&c.default_output_bindings) {
+            if self.static_local_names.contains(name)
+                && let Some(key) = self.static_local_key_for(name)
+            {
+                self.static_cell_sync(name, &key, false);
+            }
+        }
+        // §13.5.3: a default may name an earlier formal.
         self.apply_default_formal_outputs(&c.default_output_bindings);
         if c.frame_scope_hint.is_some() {
             *self.name_resolve_hint.borrow_mut() = c.prev_hint.clone();
@@ -1165,7 +1269,7 @@ impl Simulator {
             .output_bindings
             .iter()
             .filter_map(|(name, actual)| {
-                self.local_iface_aliases.last()?.get(name)?;
+                self.local_vif_frame()?.bindings.get(name)?;
                 Some((
                     actual.clone(),
                     self.iface_alias_for(name).unwrap_or_default(),
@@ -1185,16 +1289,6 @@ impl Simulator {
         self.continue_flag = c.saved_continue;
         self.sync_static_locals();
         let locals = self.pop_local_frame_take().unwrap_or_default();
-        for (key, previous) in c.saved_vif_formals {
-            match previous {
-                Some(v) => {
-                    self.signals.insert(key, v);
-                }
-                None => {
-                    self.signals.remove(&key);
-                }
-            }
-        }
         for (port_name, caller_expr) in &c.output_bindings {
             if let Some(val) = locals.get(port_name) {
                 self.assign_value(caller_expr, val);
@@ -1255,9 +1349,9 @@ impl Simulator {
             for k in keys {
                 self.signals.remove(&k);
             }
-            self.module.associative_arrays.remove(&param_name);
+            class_metadata!(self.module.associative_arrays, remove(&param_name));
             if !self.module.assoc_defaults.is_empty() {
-                self.module.assoc_defaults.remove(&param_name);
+                class_metadata!(self.module.assoc_defaults, remove(&param_name));
             }
         }
         self.writeback_array_args(&staged_arrays);
@@ -1552,8 +1646,18 @@ impl Simulator {
         let frames = std::mem::take(&mut self.task_cleanup);
         for c in &frames {
             for (name, own) in &c.struct_formal_meta {
-                let same = self.module.packed_struct_fields.get(name) == own.packed_fields.as_ref()
-                    && self.module.packed_full_dims.get(name) == own.packed_dimensions.as_ref()
+                let same = self
+                    .module
+                    .packed_struct_fields
+                    .get(name)
+                    .map(|f| f.as_slice())
+                    == own.packed_fields.as_deref()
+                    && self
+                        .module
+                        .packed_full_dims
+                        .get(name)
+                        .map(|d| d.as_slice())
+                        == own.packed_dimensions.as_deref()
                     && self.module.packed_signal_elem_widths.get(name).copied()
                         == own
                             .packed_element_widths
@@ -1673,9 +1777,13 @@ impl Simulator {
         };
         FormalMetaParts {
             declared_type: self.module.var_decl_types.get_shared(name).cloned(),
-            packed_fields: self.module.packed_struct_fields.get(name).cloned(),
+            packed_fields: self
+                .module
+                .packed_struct_fields
+                .get(name)
+                .map(|f| f.to_vec()),
             packed_element_widths,
-            packed_dimensions: self.module.packed_full_dims.get(name).cloned(),
+            packed_dimensions: self.module.packed_full_dims.get(name).map(|d| d.to_vec()),
             class_type: self.var_class_types.get(name).cloned(),
             typedef_type: self.var_typedef_types.get(name).cloned(),
         }
@@ -1683,23 +1791,31 @@ impl Simulator {
 
     pub(super) fn clear_formal_metadata(&mut self, name: &str) {
         self.meta_note(name);
-        self.module.var_decl_types.remove(name);
-        self.module.packed_struct_fields.remove(name);
+        class_metadata!(self.module.var_decl_types, remove(name));
+        class_metadata!(self.module.packed_struct_fields, remove(name));
         self.clear_formal_elem_widths(name);
-        self.module.packed_full_dims.remove(name);
-        self.var_class_types.remove(name);
-        self.var_typedef_types.remove(name);
+        class_metadata!(self.module.packed_full_dims, remove(name));
+        class_metadata!(self.var_class_types, remove(name));
+        class_metadata!(self.var_typedef_types, remove(name));
     }
 
     /// The `packed_signal_elem_widths` part of `clear_formal_metadata`.
     pub(super) fn clear_formal_elem_widths(&mut self, name: &str) {
         self.meta_note(name);
         if self.elem_base_has_dotted(name) {
+            let metadata = &mut self.class_metadata_keys;
             self.module.packed_signal_elem_widths.retain(|key, _| {
-                key.as_str() != name
+                let keep = key.as_str() != name
                     && !key
                         .strip_prefix(name)
-                        .is_some_and(|rest| rest.starts_with('.'))
+                        .is_some_and(|rest| rest.starts_with('.'));
+                if !keep {
+                    metadata.forget(
+                        super::heap_gc::ClassMetadataField::ModulePackedSignalElemWidths,
+                        key,
+                    );
+                }
+                keep
             });
             // Every `name.…` key is gone; later calls for this base take the
             // fast path again. (Deeper stale prefixes like `name.sub` may
@@ -1708,7 +1824,7 @@ impl Simulator {
                 set.remove(name);
             }
         } else {
-            self.module.packed_signal_elem_widths.remove(name);
+            class_metadata!(self.module.packed_signal_elem_widths, remove(name));
         }
     }
 
@@ -1850,25 +1966,25 @@ impl Simulator {
         let packed_element_widths = if self.elem_base_has_dotted(name) {
             let snap = self.snapshot_formal_parts(name).packed_element_widths;
             for (k, _) in &snap {
-                self.module.packed_signal_elem_widths.remove(k);
+                class_metadata!(self.module.packed_signal_elem_widths, remove(k));
             }
             snap
         } else {
-            self.module
-                .packed_signal_elem_widths
-                .remove_entry(name)
+            class_metadata!(self.module.packed_signal_elem_widths, remove_entry(name))
                 .into_iter()
                 .collect()
         };
         FormalMetadataSnapshot {
             name: name.to_string(),
             parts: FormalMetaParts {
-                declared_type: self.module.var_decl_types.remove(name),
-                packed_fields: self.module.packed_struct_fields.remove(name),
+                declared_type: class_metadata!(self.module.var_decl_types, remove(name)),
+                packed_fields: class_metadata!(self.module.packed_struct_fields, remove(name))
+                    .map(|f| f.to_vec()),
                 packed_element_widths,
-                packed_dimensions: self.module.packed_full_dims.remove(name),
-                class_type: self.var_class_types.remove(name),
-                typedef_type: self.var_typedef_types.remove(name),
+                packed_dimensions: class_metadata!(self.module.packed_full_dims, remove(name))
+                    .map(|d| d.to_vec()),
+                class_type: class_metadata!(self.var_class_types, remove(name)),
+                typedef_type: class_metadata!(self.var_typedef_types, remove(name)),
             },
         }
     }
@@ -1896,7 +2012,7 @@ impl Simulator {
             return;
         }
         for n in &frame.fresh_strings {
-            self.string_signals.remove(n);
+            class_metadata!(self.string_signals, remove(n));
         }
         for n in &frame.fresh_names {
             self.drop_fresh_local_geometry(n);
@@ -1929,9 +2045,9 @@ impl Simulator {
         }
         drop(self.take_formal_metadata(name));
         self.widths.remove(name);
-        self.signed_signals.remove(name);
-        self.real_signals.remove(name);
-        self.string_signals.remove(name);
+        class_metadata!(self.signed_signals, remove(name));
+        class_metadata!(self.real_signals, remove(name));
+        class_metadata!(self.string_signals, remove(name));
     }
 
     /// A declared type whose registration is only its width and signedness:
@@ -1962,19 +2078,19 @@ impl Simulator {
                 }
             }
             if d.signed {
-                self.signed_signals.insert(name.clone());
+                class_metadata!(self.signed_signals, insert(name.clone()));
             } else {
-                self.signed_signals.remove(&name);
+                class_metadata!(self.signed_signals, remove(&name));
             }
             if d.real {
-                self.real_signals.insert(name.clone());
+                class_metadata!(self.real_signals, insert(name.clone()));
             } else {
-                self.real_signals.remove(&name);
+                class_metadata!(self.real_signals, remove(&name));
             }
             if d.string {
-                self.string_signals.insert(name);
+                class_metadata!(self.string_signals, insert(name));
             } else {
-                self.string_signals.remove(&name);
+                class_metadata!(self.string_signals, remove(&name));
             }
             self.restore_formal_metadata(d.meta);
         }
@@ -1990,29 +2106,45 @@ impl Simulator {
         self.meta_note(name);
         // Each table ends up holding exactly the snapshot's entry for the
         // name: overwritten in place or removed, without the clear pass.
-        fn put<V>(map: &mut HashMap<String, V>, name: &str, v: Option<V>) {
-            match v {
-                Some(v) => match map.get_mut(name) {
-                    Some(slot) => *slot = v,
+        macro_rules! put {
+            ($field:ident, $saved:expr) => {
+                match $saved {
+                    Some(value) => match self.$field.get_mut(name) {
+                        Some(slot) => *slot = value,
+                        None => {
+                            class_metadata!(self.$field, insert(name.to_owned(), value));
+                        }
+                    },
                     None => {
-                        map.insert(name.to_string(), v);
+                        class_metadata!(self.$field, remove(name));
                     }
-                },
-                None => {
-                    map.remove(name);
                 }
+            };
+        }
+        match saved.declared_type {
+            Some(ty) => {
+                class_metadata!(
+                    self.module.var_decl_types,
+                    insert_shared(name.to_string(), ty)
+                );
+            }
+            None => {
+                class_metadata!(self.module.var_decl_types, remove(name));
             }
         }
-        put(
-            self.module.var_decl_types.as_map_mut(),
-            name,
-            saved.declared_type,
-        );
-        put(
-            &mut self.module.packed_struct_fields,
-            name,
-            saved.packed_fields,
-        );
+        macro_rules! put_shared {
+            ($field:ident, $saved:expr) => {
+                match $saved {
+                    Some(value) => {
+                        class_metadata!(self.module.$field, insert(name.to_owned(), value));
+                    }
+                    None => {
+                        class_metadata!(self.module.$field, remove(name));
+                    }
+                }
+            };
+        }
+        put_shared!(packed_struct_fields, saved.packed_fields);
         let mut elem_widths = saved.packed_element_widths;
         if elem_widths.iter().all(|(key, _)| key == name) && !self.elem_base_has_dotted(name) {
             // Only the exact key can be involved: overwrite or remove it.
@@ -2020,27 +2152,51 @@ impl Simulator {
                 Some((key, width)) => match self.module.packed_signal_elem_widths.get_mut(name) {
                     Some(slot) => *slot = width,
                     None => {
-                        self.module.packed_signal_elem_widths.insert(key, width);
+                        class_metadata!(self.module.packed_signal_elem_widths, insert(key, width));
                     }
                 },
                 None => {
-                    self.module.packed_signal_elem_widths.remove(name);
+                    class_metadata!(self.module.packed_signal_elem_widths, remove(name));
                 }
             }
         } else {
             self.clear_formal_elem_widths(name);
             for (key, width) in elem_widths {
                 self.note_elem_width_key(&key);
-                self.module.packed_signal_elem_widths.insert(key, width);
+                class_metadata!(self.module.packed_signal_elem_widths, insert(key, width));
             }
         }
-        put(
-            &mut self.module.packed_full_dims,
-            name,
-            saved.packed_dimensions,
-        );
-        put(&mut self.var_class_types, name, saved.class_type);
-        put(&mut self.var_typedef_types, name, saved.typedef_type);
+        put_shared!(packed_full_dims, saved.packed_dimensions);
+        put!(var_class_types, saved.class_type);
+        put!(var_typedef_types, saved.typedef_type);
+    }
+
+    /// §7.4.1/§13.5: a plain vector formal or return variable of a class
+    /// method binds without `register_formal_type_metadata`, so a range
+    /// other than `[w-1:0]` (`input logic [0:7] f`) was never recorded and
+    /// `f[0]` read and wrote bit 0, or another scope's range under the name
+    /// was used. Record the variable's own range, or drop that entry, behind
+    /// the method's metadata save (`meta_note`).
+    pub(super) fn note_plain_formal_range(&mut self, name: &str, dt: &DataType) {
+        let dims = match dt {
+            DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }
+                if dimensions.len() == 1 =>
+            {
+                super::elaborate::packed_full_dims_of(dt, &self.module.parameters)
+            }
+            _ => None,
+        };
+        match dims {
+            Some(d) if self.module.packed_full_dims.get(name).map(|x| x.as_slice()) != Some(d.as_slice()) => {
+                self.meta_note(name);
+                class_metadata!(self.module.packed_full_dims, insert(name.to_string(), d));
+            }
+            None if self.module.packed_full_dims.contains_key(name) => {
+                self.meta_note(name);
+                class_metadata!(self.module.packed_full_dims, remove(name));
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn register_formal_type_metadata(
@@ -2051,9 +2207,10 @@ impl Simulator {
     ) {
         // `clear_formal_metadata` notes `name` before any write.
         self.clear_formal_metadata(name);
-        self.module
-            .var_decl_types
-            .insert(name.to_string(), dt.clone());
+        class_metadata!(
+            self.module.var_decl_types,
+            insert(name.to_string(), dt.clone())
+        );
         if let DataType::TypeReference {
             name: type_name,
             type_args,
@@ -2065,12 +2222,12 @@ impl Simulator {
             // WIDTH table, which misfiled class-typed formals into the
             // typedef maps (`class_of_var` missed them).
             if self.module.classes.contains_key(&type_name) {
-                self.var_class_types.insert(name.to_string(), type_name);
+                class_metadata!(self.var_class_types, insert(name.to_string(), type_name));
                 self.note_formal_type_args(name, type_args);
             } else if self.module.enum_members.contains_key(&type_name)
                 || self.module.typedefs.contains_key(&type_name)
             {
-                self.var_typedef_types.insert(name.to_string(), type_name);
+                class_metadata!(self.var_typedef_types, insert(name.to_string(), type_name));
             }
         }
         if !no_unpacked_dims {
@@ -2083,11 +2240,12 @@ impl Simulator {
             )
             .filter(|dims| dims.len() > 1)
             {
-                self.module.packed_full_dims.insert(name.to_string(), dims);
+                class_metadata!(self.module.packed_full_dims, insert(name.to_string(), dims));
                 if let Some(width) = self.ast_decl_elem_width(dt) {
-                    self.module
-                        .packed_signal_elem_widths
-                        .insert(name.to_string(), width);
+                    class_metadata!(
+                        self.module.packed_signal_elem_widths,
+                        insert(name.to_string(), width)
+                    );
                 }
             }
             return;
@@ -2098,7 +2256,10 @@ impl Simulator {
         if Self::type_is_plain_scalar(dt) || self.plain_class_ref(dt).is_some() {
             if let Some(fdims) = super::elaborate::packed_full_dims_of(dt, &self.module.parameters)
             {
-                self.module.packed_full_dims.insert(name.to_string(), fdims);
+                class_metadata!(
+                    self.module.packed_full_dims,
+                    insert(name.to_string(), fdims)
+                );
             }
             return;
         }
@@ -2115,9 +2276,10 @@ impl Simulator {
                 &self.module.typedefs,
             )
         }) {
-            self.module
-                .packed_signal_elem_widths
-                .insert(name.to_string(), ew);
+            class_metadata!(
+                self.module.packed_signal_elem_widths,
+                insert(name.to_string(), ew)
+            );
         }
         if let Some(fdims) = super::elaborate::packed_full_dims_of(dt, &self.module.parameters)
             .or_else(|| super::elaborate::packed_full_dims_of(&dt1, &self.module.parameters))
@@ -2130,9 +2292,12 @@ impl Simulator {
             })
             .or_else(|| self.struct_array_full_dims(dt))
         {
-            self.module.packed_full_dims.insert(name.to_string(), fdims);
+            class_metadata!(
+                self.module.packed_full_dims,
+                insert(name.to_string(), fdims)
+            );
         }
-        if let DataType::Struct(su) = self.resolve_dt(dt) {
+        if let DataType::Struct(su) = self.resolve_dt_in_ctx(dt) {
             for m in &su.members {
                 let (ew, fd) = super::elaborate::packed_member_meta(
                     &m.data_type,
@@ -2144,26 +2309,310 @@ impl Simulator {
                     let key = format!("{}.{}", name, mdecl.name.name);
                     if let Some(ew) = ew {
                         self.note_elem_width_key(&key);
-                        self.module
-                            .packed_signal_elem_widths
-                            .insert(key.clone(), ew);
+                        class_metadata!(
+                            self.module.packed_signal_elem_widths,
+                            insert(key.clone(), ew)
+                        );
                     }
                     // §7.4.1: every dimension, so `a.f0[i][j][k]` of a
                     // typedef-element member selects an element at each index.
                     if let Some(fd) = &fd {
                         self.meta_note(&key);
-                        self.module.packed_full_dims.insert(key, fd.clone());
+                        class_metadata!(self.module.packed_full_dims, insert(key, fd.clone()));
                     }
                 }
             }
         }
-        if let Some(fields) = self.formal_struct_layout(dt) {
-            if !fields.is_empty() {
-                self.module
-                    .packed_struct_fields
-                    .insert(name.to_string(), fields);
+        if let Some(fields) = self.packed_struct_layout_in_ctx(dt)
+            && !fields.is_empty()
+            && self
+                .module
+                .packed_struct_fields
+                .get(name)
+                .is_none_or(|cur| cur.as_slice() != fields.as_slice())
+        {
+            class_metadata!(
+                self.module.packed_struct_fields,
+                insert(name.to_string(), fields)
+            );
+        }
+    }
+
+    pub(super) fn resolve_dt_in_ctx(&self, dt: &DataType) -> DataType {
+        if let Some(Some(ctx)) = self.class_context_stack.last().as_ref() {
+            let mut cur = dt;
+            for _ in 0..16 {
+                let DataType::TypeReference {
+                    name,
+                    dimensions,
+                    type_args,
+                    ..
+                } = cur
+                else {
+                    break;
+                };
+                if !dimensions.is_empty() || !type_args.is_empty() || name.has_scope() {
+                    break;
+                }
+                match self.class_local_typedef(ctx, &name.name.name) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            return self.resolve_dt(cur);
+        }
+        self.resolve_dt(dt)
+    }
+
+    /// Follow lexical alias links, retaining the owner of the final target.
+    fn follow_class_local_typedef<'a>(
+        &'a self,
+        cls_name: &str,
+        init_dt: &DataType,
+    ) -> Option<(&'a str, &'a DataType)> {
+        let mut local = None;
+        let mut owner = cls_name;
+        let mut cur = init_dt;
+        for _ in 0..16 {
+            let DataType::TypeReference { name, dimensions, type_args, .. } = cur else {
+                break;
+            };
+            if !dimensions.is_empty() || !type_args.is_empty() || name.has_scope() {
+                break;
+            }
+            let Some((next_owner, next)) = self.class_local_typedef_decl(owner, &name.name.name) else {
+                break;
+            };
+            local = Some((next_owner, next));
+            owner = next_owner;
+            cur = next;
+        }
+        local
+    }
+
+    fn populate_class_chain_params(&self, cls_name: &str, params: &mut HashMap<String, Value>) {
+        let mut chain = Vec::new();
+        let mut c = Some(cls_name.to_string());
+        while let Some(cn) = c {
+            if chain.len() >= 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(&cn) else {
+                break;
+            };
+            chain.push(cd);
+            c = cd.extends.clone();
+        }
+        for cd in chain.iter().rev() {
+            for (pn, init) in &cd.param_defaults {
+                if let Some(init) = init {
+                    let env = super::elaborate::ParamEnv::Overlay {
+                        base: &self.module.parameters,
+                        top: params,
+                    };
+                    if let Some(v) =
+                        super::elaborate::const_eval_i64_with_params_env(init, Some(&env))
+                    {
+                        params.insert(pn.clone(), Value::from_u64(v as u64, 32));
+                    }
+                }
             }
         }
+    }
+
+    /// Value bindings for a typedef declared in an ancestor of the active
+    /// specialization (§6.18, §8.25).
+    fn class_typedef_spec_params(
+        &mut self,
+        base: &str,
+        signature: &str,
+        owner: &str,
+    ) -> Option<HashMap<String, Value>> {
+        let sig = self.ancestor_spec(base, signature, owner)?;
+        let saved = self.current_spec.replace((owner.to_string(), sig));
+        let mut params = self.class_spec_value_params().unwrap_or_default();
+        self.current_spec = saved;
+        // Evaluate body constants after the specialization is bound. The
+        // derived class may declare a constant with the same name.
+        for (name, init) in &self.module.classes.get(owner)?.param_defaults {
+            if params.contains_key(name) {
+                continue;
+            }
+            let env = super::elaborate::ParamEnv::Overlay {
+                base: &self.module.parameters,
+                top: &params,
+            };
+            if let Some(value) = init.as_ref().and_then(|expr| {
+                super::elaborate::const_eval_i64_with_params_env(expr, Some(&env))
+            }) {
+                params.insert(name.clone(), Value::from_u64(value as u64, 32));
+            }
+        }
+        Some(params)
+    }
+
+    /// Resolve a scoped inherited typedef using the ancestor's bindings,
+    /// for both scalar widths and the member layout of packed structs.
+    pub(super) fn scoped_inherited_typedef(
+        &mut self,
+        name: &crate::ast::types::TypeName,
+    ) -> Option<(DataType, HashMap<String, Value>)> {
+        let scope = name.scopes.last()?;
+        let base = &scope.name.name;
+        let (owner, target) = self.class_local_typedef_decl(base, &name.name.name)?;
+        let (owner, target) = self.follow_class_local_typedef(owner, target).unwrap_or((owner, target));
+        if owner == base {
+            return None;
+        }
+        let owner = owner.to_string();
+        let target = target.clone();
+        let args = scope
+            .type_args
+            .iter()
+            .map(|arg| self.expr_to_spec_fragment(arg))
+            .collect::<Option<Vec<_>>>()?;
+        let sig = self.canonicalize_spec_sig(base, &args.join(","));
+        let bindings = self.class_typedef_spec_params(base, &sig, &owner)?;
+        let mut params = self.module.parameters.clone();
+        self.populate_class_chain_params(&owner, &mut params);
+        params.extend(bindings);
+        Some((target, params))
+    }
+
+    pub(super) fn packed_struct_layout_in_ctx(
+        &mut self,
+        dt: &DataType,
+    ) -> Option<Vec<(String, u32, u32)>> {
+        if let DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } = dt
+            && dimensions.is_empty()
+            && type_args.is_empty()
+            && name.has_scope()
+            && let Some(scope) = name.scopes.last()
+            && let Some(cls) = self.module.classes.get(&scope.name.name).cloned()
+            && let Some((owner, target_dt)) = self.class_local_typedef_decl(&cls.name, &name.name.name)
+        {
+            let target_dt = self
+                .follow_class_local_typedef(owner, target_dt)
+                .map_or_else(|| target_dt.clone(), |(_, dt)| dt.clone());
+            if let Some((target, params)) = self.scoped_inherited_typedef(name) {
+                return super::elaborate::packed_struct_field_layout(
+                    &target,
+                    &params,
+                    &self.module.typedefs,
+                    &self.module.typedef_types,
+                );
+            }
+            if !scope.type_args.is_empty() || self.class_chain_has_value_params(&cls.name) {
+                let mut params = self.module.parameters.clone();
+                self.populate_class_chain_params(&cls.name, &mut params);
+                let mut overridden: HashSet<String> = HashSet::default();
+                for (i, arg) in scope.type_args.iter().enumerate() {
+                    let (pn, e) = match &arg.kind {
+                        ExprKind::NamedArg {
+                            name: pn,
+                            expr: Some(e),
+                        } if !cls.type_param_names.iter().any(|t| t == &pn.name) => {
+                            (pn.name.clone(), e.as_ref())
+                        }
+                        ExprKind::NamedArg { .. } => continue,
+                        _ => match cls.param_order.get(i) {
+                            Some(pn) if !cls.type_param_names.iter().any(|t| t == pn) => {
+                                (pn.clone(), arg)
+                            }
+                            _ => continue,
+                        },
+                    };
+                    let val = {
+                        let env = super::elaborate::ParamEnv::Overlay {
+                            base: &self.module.parameters,
+                            top: &params,
+                        };
+                        super::elaborate::const_eval_i64_with_params_env(e, Some(&env))
+                            .map(|v| Value::from_u64(v as u64, 32))
+                    }
+                    .unwrap_or_else(|| self.eval_expr(e));
+                    params.insert(pn.clone(), val);
+                    overridden.insert(pn);
+                }
+                if !overridden.is_empty() {
+                    for (pn, init) in &cls.param_defaults {
+                        if !overridden.contains(pn)
+                            && let Some(init) = init
+                        {
+                            let env = super::elaborate::ParamEnv::Overlay {
+                                base: &self.module.parameters,
+                                top: &params,
+                            };
+                            if let Some(v) =
+                                super::elaborate::const_eval_i64_with_params_env(init, Some(&env))
+                            {
+                                params.insert(pn.clone(), Value::from_u64(v as u64, 32));
+                            }
+                        }
+                    }
+                }
+                return super::elaborate::packed_struct_field_layout(
+                    &target_dt,
+                    &params,
+                    &self.module.typedefs,
+                    &self.module.typedef_types,
+                )
+                .or_else(|| Self::untagged_union_layout(&self.module, &target_dt));
+            }
+            return super::elaborate::packed_struct_field_layout(
+                &target_dt,
+                &self.module.parameters,
+                &self.module.typedefs,
+                &self.module.typedef_types,
+            )
+            .or_else(|| Self::untagged_union_layout(&self.module, &target_dt));
+        }
+        if let Some(Some(ctx)) = self.class_context_stack.last().cloned() {
+            let local = self
+                .follow_class_local_typedef(&ctx, dt)
+                .map(|(owner, dt)| (owner.to_string(), dt.clone()));
+            if local.is_some() || self.class_chain_has_value_params(&ctx) {
+                let target_dt = local.as_ref().map_or(dt, |(_, target)| target);
+                if self.class_chain_has_value_params(&ctx) {
+                    let mut params = self.module.parameters.clone();
+                    self.populate_class_chain_params(&ctx, &mut params);
+                    if let Some(spec_map) = self.class_spec_value_params() {
+                        params.extend(spec_map);
+                    }
+                    if let Some(h) = self.this_stack.last().copied().flatten() {
+                        params.extend(self.instance_value_params(h));
+                    }
+                    if let Some((owner, _)) = &local
+                        && *owner != ctx
+                        && let Some((base, sig)) = self.current_spec.clone()
+                    {
+                        if let Some(spec) = self.class_typedef_spec_params(&base, &sig, owner) {
+                            params.extend(spec);
+                        }
+                    }
+                    return super::elaborate::packed_struct_field_layout(
+                        target_dt,
+                        &params,
+                        &self.module.typedefs,
+                        &self.module.typedef_types,
+                    )
+                    .or_else(|| Self::untagged_union_layout(&self.module, target_dt));
+                }
+                return super::elaborate::packed_struct_field_layout(
+                    target_dt,
+                    &self.module.parameters,
+                    &self.module.typedefs,
+                    &self.module.typedef_types,
+                )
+                .or_else(|| Self::untagged_union_layout(&self.module, target_dt));
+            }
+        }
+        self.formal_struct_layout(dt)
     }
 
     /// `packed_struct_field_layout` of a formal's type, memoized per named
@@ -2252,9 +2701,8 @@ impl Simulator {
                     .and_then(|locals| locals.get(name))
                     .cloned();
                 let binding = self
-                    .local_iface_aliases
-                    .last()
-                    .and_then(|frame| frame.get(name))
+                    .local_vif_frame()
+                    .and_then(|frame| frame.bindings.get(name))
                     .cloned();
                 (actual.clone(), value, binding)
             })
@@ -2288,9 +2736,11 @@ impl Simulator {
             .push(receiver.and_then(|(handle, _)| *handle));
         self.class_context_stack
             .push(receiver.map(|(_, class)| class.clone()));
+        self.local_iface_aliases.push(None);
         let saved = std::mem::replace(&mut self.current_spec, spec);
         let result = f(self);
         self.current_spec = saved;
+        self.local_iface_aliases.pop();
         self.class_context_stack.pop();
         self.this_stack.pop();
         result
@@ -2364,23 +2814,7 @@ impl Simulator {
                 let is_vif = if let Some(bound) = bound_types[i].as_deref() {
                     // §8.25: the callee's concrete type takes precedence over
                     // any same-named typedef in the surrounding context.
-                    let explicit = bound.trim_start().starts_with("virtual");
-                    let base = bound
-                        .trim_start_matches("virtual")
-                        .trim()
-                        .split(['#', '.'])
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    (self.module.interfaces.contains(base)
-                        && (explicit
-                            || !(self.module.classes.contains_key(base)
-                                || self.module.covergroups.contains_key(base))))
-                        || self
-                            .module
-                            .typedef_types
-                            .get(bound)
-                            .is_some_and(|dt| self.is_virtual_iface_type(dt))
+                    self.bound_type_is_vif(bound)
                 } else {
                     self.is_virtual_iface_type(&port.data_type)
                 };
@@ -2394,11 +2828,8 @@ impl Simulator {
             .iter()
             .enumerate()
             .filter_map(|(i, port)| {
-                (port.direction == PortDirection::Output
-                    && (method_ctx.is_some()
-                        || matches!(td.lifetime, Some(crate::ast::types::Lifetime::Automatic)))
-                    && self.port_class_ref(port).is_some())
-                .then_some(i)
+                (port.direction == PortDirection::Output && self.port_class_ref(port).is_some())
+                    .then_some(i)
             })
             .collect();
         if let Some(saved) = saved_type_context {
@@ -2449,48 +2880,6 @@ impl Simulator {
                 }
             })
             .collect();
-        let saved_vif_formals: Vec<_> = td
-            .ports
-            .iter()
-            .enumerate()
-            .filter(|(i, port)| {
-                vif_formal_indices.contains(i) || self.vif_local_names.contains(&port.name.name)
-            })
-            .map(|(_, port)| {
-                let key = format!("__vif_local__{}", port.name.name);
-                let prior = self.signals.get(&key).cloned();
-                (key, prior)
-            })
-            .collect();
-        // §25.9 via the __vif_local__ convention: a virtual-interface ACTUAL
-        // records its interface under the formal's name (cleared otherwise so
-        // a stale same-named formal from an earlier call can't leak).
-        for (i, port) in td.ports.iter().enumerate() {
-            if !Self::formal_may_carry_vif(&port.data_type) {
-                continue;
-            }
-            // A plain class formal cannot be bound to an interface.
-            let nm = bound_vifs
-                .iter()
-                .find(|(index, _)| *index == i)
-                .map(|(_, bound)| bound.clone());
-            match nm {
-                Some(nm) => {
-                    self.vif_local_names.insert(port.name.name.clone());
-                    self.signals.insert(
-                        format!("__vif_local__{}", port.name.name),
-                        Value::from_string(&nm),
-                    );
-                }
-                // No key was ever made under this name, so the removal
-                // would find nothing and nothing is written.
-                None if !self.vif_local_names.contains(&port.name.name) => {}
-                None => {
-                    self.signals
-                        .remove(&format!("__vif_local__{}", port.name.name));
-                }
-            }
-        }
         let mut assoc_params: Vec<(String, String, bool)> = Vec::new(); // (param_name, caller_array_name, is_out)
         let mut array_params: Vec<String> = Vec::new(); // param names with unpacked Range dim
         let mut identity_formals: Vec<String> = Vec::new(); // ref aggregates bound by identity
@@ -2498,6 +2887,9 @@ impl Simulator {
         let formal_dyn = self.begin_formal_dyn();
         let mut array_writebacks: Vec<(String, String, i64, i64)> = Vec::new();
         let mut queue_writebacks: Vec<(String, String)> = Vec::new();
+        let static_task =
+            method_ctx.is_none() && td.lifetime != Some(crate::ast::types::Lifetime::Automatic);
+        let mut static_outputs = Vec::new();
         let mut leaf_aliases: Vec<(String, String)> = Vec::new();
         for (i, port) in td.ports.iter().enumerate() {
             // A type-parameter formal's bound type: a typedef (an unpacked
@@ -2519,8 +2911,10 @@ impl Simulator {
                 let base = b.split('#').next().unwrap_or(b);
                 if self.module.classes.contains_key(base) {
                     frame_types.0.insert(port.name.name.clone(), b.to_string());
-                    self.var_class_types
-                        .insert(port.name.name.clone(), b.to_string());
+                    class_metadata!(
+                        self.var_class_types,
+                        insert(port.name.name.clone(), b.to_string())
+                    );
                 } else if self.module.enum_members.contains_key(b)
                     || self.module.typedefs.contains_key(b)
                 {
@@ -2617,6 +3011,7 @@ impl Simulator {
                 if let Some((store, caller)) = self.bind_queue_param(
                     &port.name.name,
                     &eff_dims,
+                    port.dimensions.is_empty(),
                     actual,
                     &port.data_type,
                     port.direction,
@@ -2664,14 +3059,55 @@ impl Simulator {
                     // §13.5.3 (1800-2023): an omitted argument with a default
                     // binds the default as its actual, so `output o = a`
                     // copies `o` back to `a` on return.
-                    let val = if port.direction == PortDirection::Output
-                        && (vif_formal_indices.contains(&i) || output_class_indices.contains(&i))
-                    {
-                        Value::zero(32)
+                    let val = if port.direction == PortDirection::Output {
+                        let name = &port.name.name;
+                        // A class type parameter is bound in the callee. Its
+                        // value set and default can differ even for types of
+                        // the same width (or without an integral width).
+                        let concrete = bound.and_then(|b| self.resolve_type_binding_dt(b));
+                        let dt = concrete.as_ref().unwrap_or(&data_type);
+                        let default = if vif_formal_indices.contains(&i)
+                            || output_class_indices.contains(&i)
+                            || concrete
+                                .as_ref()
+                                .is_some_and(|dt| self.type_ref_is_class_handle(dt))
+                        {
+                            Value::zero(32)
+                        } else {
+                            let width = super::elaborate::resolve_type_width(
+                                dt,
+                                Some(&self.module.parameters),
+                                Some(&self.module.typedefs),
+                            );
+                            self.formal_type_default(dt, width.max(1))
+                        };
+                        // §13.3.2: all invocations of a static task share the
+                        // formal. An NBA to it may mature after the copy-out.
+                        if static_task && !vif_formal_indices.contains(&i) {
+                            let task = &td.name.name.name;
+                            let key = match self.subroutine_decl_scope(task, td.span, true) {
+                                Some(pkg) => format!("{pkg}::{task}::{name}"),
+                                None => format!("{task}::{name}"),
+                            };
+                            self.static_local_first[name.as_bytes()[0] as usize] = true;
+                            self.static_local_names.insert(name.clone());
+                            self.static_local_keys.insert(key.clone());
+                            let value = self
+                                .static_local_vars
+                                .entry(key.clone())
+                                .or_insert(default)
+                                .clone();
+                            static_outputs.push((name.clone(), key));
+                            value
+                        } else {
+                            default
+                        }
                     } else {
+                        let is_vif = vif_formal_indices.contains(&i)
+                            && !self.vif_collection_formal(port);
                         if arg_supplied(i) {
                             let value = self.eval_expr(&args[i]);
-                            self.vif_argument_value(port, &args[i], value)
+                            self.vif_argument_value_resolved(is_vif, false, &args[i], value)
                         } else if let Some(default) = &port.default {
                             self.in_subroutine_default_scope(
                                 default_receiver.as_ref(),
@@ -2680,7 +3116,9 @@ impl Simulator {
                                     sim.push_local_frame_typed(locals.clone(), frame_types.clone());
                                     sim.push_pending_formal_dyn(&formal_dyn);
                                     let value = sim.eval_expr(default);
-                                    let value = sim.vif_argument_value(port, default, value);
+                                    let value = sim.vif_argument_value_resolved(
+                                        is_vif, false, default, value,
+                                    );
                                     sim.pop_pending_formal_dyn();
                                     sim.pop_local_frame();
                                     value
@@ -2736,8 +3174,12 @@ impl Simulator {
                         continue;
                     }
                     let val = if arg_supplied(i) {
-                        let value = self.eval_expr(&args[i]);
-                        self.vif_argument_value(port, &args[i], value)
+                        let is_vif = vif_formal_indices.contains(&i)
+                            && !self.vif_collection_formal(port);
+                        let value = scope_aliases.get(i).and_then(Option::as_deref)
+                            .and_then(|key| self.ref_alias_peek(key))
+                            .unwrap_or_else(|| self.eval_expr(&args[i]));
+                        self.vif_argument_value_resolved(is_vif, false, &args[i], value)
                     } else {
                         Value::zero(32)
                     };
@@ -2747,18 +3189,27 @@ impl Simulator {
                     }
                 }
                 _ => {
+                    let is_vif =
+                        vif_formal_indices.contains(&i) && !self.vif_collection_formal(port);
                     let mut val = if arg_supplied(i) {
                         // §13.5, §11.6.1: as a function's (`exec_function_call`),
                         // a task's input actual is context-determined by its
                         // formal; `t(x + y)` over 8-bit operands lost the carry.
+                        // A module- or package-scope task's formal sized by a
+                        // parameter (`input [W-1:0] v`) gives its width too.
+                        let width = if method_ctx.is_none() {
+                            self.free_actual_context_width(port)
+                        } else {
+                            self.actual_context_width(port)
+                        };
                         let value = match self.formal_pattern_value(port, &args[i]) {
                             Some(v) => v,
-                            None => match self.actual_context_width(port) {
+                            None => match width {
                                 Some(w) => self.eval_expr_ctx(&args[i], w),
                                 None => self.eval_expr(&args[i]),
                             },
                         };
-                        self.vif_argument_value(port, &args[i], value)
+                        self.vif_argument_value_resolved(is_vif, false, &args[i], value)
                     } else if let Some(def) = &port.default {
                         // Caller omitted this arg → apply the formal's default
                         // value (was incorrectly using 0). E.g.
@@ -2771,7 +3222,8 @@ impl Simulator {
                                 sim.push_local_frame_typed(locals.clone(), frame_types.clone());
                                 sim.push_pending_formal_dyn(&formal_dyn);
                                 let value = sim.eval_formal_default(port, def);
-                                let value = sim.vif_argument_value(port, def, value);
+                                let value =
+                                    sim.vif_argument_value_resolved(is_vif, false, def, value);
                                 sim.pop_pending_formal_dyn();
                                 sim.pop_local_frame();
                                 value
@@ -2801,26 +3253,21 @@ impl Simulator {
             }
         }
         // §13.5.3 / §25.9: defaults have been evaluated once in the
-        // declaration scope. Bind their resulting token, including null, and
-        // keep the task's identity store in step with its dispatch alias.
+        // declaration scope. Record their resolved instance for the task's
+        // per-frame alias table.
         for (i, port) in td.ports.iter().enumerate() {
             if args.get(i).filter(|_| arg_supplied(i)).is_some() || !vif_formal_indices.contains(&i)
             {
                 continue;
             }
-            let bound = locals
+            if let Some(bound) = locals
                 .get(&port.name.name)
                 .and_then(|v| v.to_u64())
                 .filter(|&token| token != 0)
                 .and_then(|token| self.iface_by_token(token))
-                .map(str::to_string);
-            let key = format!("__vif_local__{}", port.name.name);
-            if let Some(bound) = bound {
-                self.vif_local_names.insert(port.name.name.clone());
-                self.signals.insert(key, Value::from_string(&bound));
+                .map(str::to_string)
+            {
                 bound_vifs.push((i, bound));
-            } else {
-                self.signals.remove(&key);
             }
         }
         // The select metadata of this activation's formals (see
@@ -2843,7 +3290,7 @@ impl Simulator {
         self.push_local_frame_typed(locals, frame_types);
         // §6.21: open a static-local sync frame keyed by this task name.
         let sync_name = self.sync_frame_name(&td.name.name.name);
-        self.static_local_syncs.push((sync_name, Vec::new()));
+        self.static_local_syncs.push((sync_name, static_outputs));
         // LRM §25.9: virtual-interface formals. When a formal's
         // declared data type names a known interface, register an
         // alias from the formal name to the caller's actual ident.
@@ -2852,7 +3299,7 @@ impl Simulator {
         // `<bound>.member` for the duration of this call.
         let mut iface_alias_frame: HashMap<String, String> = HashMap::default();
         for (i, port) in td.ports.iter().enumerate() {
-            if port.dimensions.is_empty() && vif_formal_indices.contains(&i) {
+            if !self.vif_collection_formal(port) && vif_formal_indices.contains(&i) {
                 iface_alias_frame.insert(
                     port.name.name.clone(),
                     bound_vifs
@@ -2863,12 +3310,15 @@ impl Simulator {
                 );
             }
         }
-        if !iface_alias_frame.is_empty() {
-            // §13.5/§25.9: task bindings travel with parked process frames;
-            // function bindings use their existing flat-slot writeback path.
-            iface_alias_frame.insert("__xezim_task_vif_frame__".into(), String::new());
-        }
-        self.local_iface_aliases.push(iface_alias_frame);
+        let vif_frame = if iface_alias_frame.is_empty() {
+            None
+        } else {
+            Some(Box::new(VifAliasFrame {
+                is_task_frame: true,
+                bindings: iface_alias_frame,
+            }))
+        };
+        self.local_iface_aliases.push(vif_frame);
         // SV-2023: redirect NBAs targeting a `ref` formal back to the caller's
         // actual variable (IEEE 1800-2023 §13.5.2).
         let mut ref_map: HashMap<String, Expression> = HashMap::default();
@@ -3005,7 +3455,6 @@ impl Simulator {
             queue_writebacks,
             output_bindings,
             default_output_bindings,
-            saved_vif_formals,
             assoc_params,
             array_params,
             pushed_string_formals,

@@ -122,7 +122,7 @@ fn block(mut v: Vec<Statement>, span: Span) -> Statement {
         Statement::new(
             StatementKind::SeqBlock {
                 name: None,
-                stmts: v,
+                stmts: v.into(),
             },
             span,
         )
@@ -372,8 +372,8 @@ impl Instr<'_> {
         let rebuilt = |kind| Statement::new(kind, span);
         match s.kind {
             StatementKind::SeqBlock { name, stmts } => {
-                let stmts = self.stmts(stmts);
-                out.push(rebuilt(StatementKind::SeqBlock { name, stmts }));
+                let stmts = self.stmts(stmts.to_vec());
+                out.push(rebuilt(StatementKind::SeqBlock { name, stmts: stmts.into() }));
             }
             // Each fork branch stays one process.
             StatementKind::ParBlock {
@@ -507,7 +507,7 @@ impl Instr<'_> {
             | StatementKind::Cross { .. }
             | StatementKind::ScopePop
             | StatementKind::LoopStep
-            | StatementKind::ForeachTail { .. }
+            | StatementKind::ForeachTail(_)
             | StatementKind::ForeverTail { .. }
             | StatementKind::RsAction { .. }
             | StatementKind::RsReturn) => out.push(rebuilt(kind)),
@@ -840,14 +840,14 @@ impl Lines<'_> {
         let texts = &self.module.source_texts;
         let i = match src
             .map(|s| s as usize)
-            .filter(|&s| texts.get(s).is_some_and(|t| span.start < t.len()))
+            .filter(|&s| texts.get(s).is_some_and(|t| (span.start as usize) < t.len()))
         {
             Some(i) => i,
             None => {
                 let mut fits = texts
                     .iter()
                     .enumerate()
-                    .filter(|(_, t)| span.start < t.len());
+                    .filter(|(_, t)| (span.start as usize) < t.len());
                 let (i, _) = fits.next()?;
                 if fits.next().is_some() {
                     return None;
@@ -863,7 +863,7 @@ impl Lines<'_> {
                 .map(|(p, _)| p)
                 .collect()
         });
-        let out_line = nl.partition_point(|&p| p < span.start);
+        let out_line = nl.partition_point(|&p| p < span.start as usize);
         if let Some(m) = self.module.source_line_maps.get(i).and_then(|m| m.as_ref()) {
             if let Some((f, l)) = m.file_line(out_line) {
                 return Some((f.to_string(), l));
@@ -1130,7 +1130,7 @@ impl Simulator {
             .module
             .instances
             .iter()
-            .map(|i| i.path.clone())
+            .map(|i| i.path.to_string())
             .collect();
         let mut cov = CodeCov {
             kinds,
@@ -1218,12 +1218,26 @@ impl Simulator {
                 .chain(self.module.tasks.iter().map(|(k, t)| (k, t.span)))
                 .filter_map(|(k, sp)| {
                     let (_, leaf) = k.rsplit_once('.')?;
-                    Some((leaf.to_string(), sp.start))
+                    Some((leaf.to_string(), sp.start as usize))
                 })
                 .collect();
             let copy = |k: &str, sp: Span| {
-                !k.contains('.') && !k.contains("::") && dotted.contains(&(k.to_string(), sp.start))
+                !k.contains('.')
+                    && !k.contains("::")
+                    && dotted.contains(&(k.to_string(), sp.start as usize))
             };
+            // Materialize any deferred instance-scoped callable bodies before
+            // instrumenting so per-instance signal references are in place.
+            let deferred_fns: Vec<String> =
+                self.module.deferred_function_bodies.keys().cloned().collect();
+            for key in deferred_fns {
+                Self::materialize_deferred_fn_in_place(&mut self.module, &key);
+            }
+            let deferred_tasks: Vec<String> =
+                self.module.deferred_task_bodies.keys().cloned().collect();
+            for key in deferred_tasks {
+                Self::materialize_deferred_task_in_place(&mut self.module, &key);
+            }
             let mut functions = std::mem::take(&mut self.module.functions).into_map();
             for (key, fd) in functions.iter_mut() {
                 if copy(key, fd.span) && !self.module.pkg_subr_owner.contains_key(key.as_str()) {
@@ -1312,9 +1326,9 @@ impl Simulator {
         module: &ElaboratedModule,
         code_cov: &mut Option<Box<CodeCov>>,
         hits: &mut Vec<u64>,
-        ca: &mut crate::compiler::elaborate::ContinuousAssignment,
+        ca: &mut crate::compiler::elaborate::FullContinuousAssignment,
     ) -> Option<u32> {
-        let (span, scope) = ca.origin.clone()?;
+        let (span, scope) = ca.origin().cloned()?;
         let cov = code_cov.as_mut()?;
         let kinds = cov.kinds;
         let scope = if scope.is_empty() {
@@ -1322,7 +1336,7 @@ impl Simulator {
                 .and_then(|n| n.rsplit_once('.').map(|(p, _)| p.to_string()))
                 .unwrap_or_default()
         } else {
-            scope
+            scope.to_string()
         };
         let paths = std::mem::take(&mut cov.inst_paths);
         let sc = Self::cov_instance_scope(module, cov, &paths, &scope);
@@ -1336,7 +1350,7 @@ impl Simulator {
         ins.expr(&mut ca.rhs);
         let mut counter = None;
         if kinds & KIND_STATEMENT != 0 {
-            let key = (span.start, span.end, scope);
+            let key = (span.start as usize, span.end as usize, scope);
             counter = Some(match ins.cov.ca_counter.get(&key) {
                 Some(&c) => c,
                 None => {
@@ -1425,7 +1439,7 @@ impl Simulator {
                 .instances
                 .iter()
                 .find(|i| i.path == inst)
-                .map(|i| i.def_name.clone())
+                .map(|i| i.def_name.to_string())
                 .unwrap_or_default()
         };
         let src = module.src_file_of_module.get(&unit).copied();
@@ -1673,7 +1687,9 @@ impl Simulator {
                     return false;
                 }
                 if let Some(t) = &sig.type_name {
-                    if module.classes.contains_key(t) || module.interfaces.contains(t) {
+                    if module.classes.contains_key(t.as_str())
+                        || module.interfaces.contains(t.as_str())
+                    {
                         return false;
                     }
                     // Instances and generate blocks are scopes, not signals
@@ -1843,7 +1859,7 @@ impl Simulator {
             reports[s.scope as usize].stmts.push(StmtRow {
                 file,
                 line,
-                start: s.span.start,
+                start: s.span.start as usize,
                 kind: s.kind,
                 count: count(s.counter),
             });
@@ -1867,7 +1883,7 @@ impl Simulator {
             reports[b.scope as usize].branches.push(BranchRow {
                 file,
                 line,
-                start: b.span.start,
+                start: b.span.start as usize,
                 kind: b.kind,
                 arms,
             });

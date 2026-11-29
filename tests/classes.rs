@@ -41,6 +41,10 @@ mod class_descending_array_members;
 mod class_formal_named_like_struct;
 #[path = "classes/class_formal_typedef_widen.rs"]
 mod class_formal_typedef_widen;
+#[path = "classes/param_typedef_formal_fast_call.rs"]
+mod param_typedef_formal_fast_call;
+#[path = "classes/param_typedef_formal_direct_call_shapes.rs"]
+mod param_typedef_formal_direct_call_shapes;
 #[path = "classes/implicit_formal_width_1044.rs"]
 mod implicit_formal_width_1044;
 #[path = "classes/class_interface_same_name.rs"]
@@ -225,6 +229,8 @@ mod compiled_method_collection_calls;
 mod compiled_method_enum_formals;
 #[path = "classes/compiled_method_ref_formals.rs"]
 mod compiled_method_ref_formals;
+#[path = "classes/class_member_ref_alias.rs"]
+mod class_member_ref_alias;
 #[path = "classes/ref_formal_array_of_collections_row.rs"]
 mod ref_formal_array_of_collections_row;
 #[path = "classes/compiled_method_string_members.rs"]
@@ -296,6 +302,12 @@ mod compiled_method_static_local_vars;
 mod compiled_nonvirtual_dispatch;
 #[path = "classes/compiled_pkg_fn_scope.rs"]
 mod compiled_pkg_fn_scope;
+#[path = "classes/compiled_pkg_param_scope.rs"]
+mod compiled_pkg_param_scope;
+#[path = "classes/compiled_pkg_scope_names.rs"]
+mod compiled_pkg_scope_names;
+#[path = "classes/bare_name_scopes_1273.rs"]
+mod bare_name_scopes_1273;
 #[path = "classes/compiled_task_wait_analysis.rs"]
 mod compiled_task_wait_analysis;
 #[path = "classes/compiled_method_type_param_members.rs"]
@@ -318,6 +330,8 @@ mod compiled_method_string_loop;
 mod compiled_method_super;
 #[path = "classes/compiled_method_tiering.rs"]
 mod compiled_method_tiering;
+#[path = "classes/compiled_method_writeback_actual_once.rs"]
+mod compiled_method_writeback_actual_once;
 #[path = "classes/constraint_algebra_inherit.rs"]
 mod constraint_algebra_inherit;
 #[path = "classes/constraint_array_sum.rs"]
@@ -362,12 +376,20 @@ mod covergroup_cross_bins;
 mod covergroup_illegal_bins;
 #[path = "classes/covergroup_implicit_names.rs"]
 mod covergroup_implicit_names;
+#[path = "classes/covergroup_cross_implicit_points.rs"]
+mod covergroup_cross_implicit_points;
 #[path = "classes/covergroup_options.rs"]
 mod covergroup_options;
+#[path = "classes/covergroup_class_options.rs"]
+mod covergroup_class_options;
 #[path = "classes/covergroup_placement.rs"]
 mod covergroup_placement;
 #[path = "classes/covergroup_queries.rs"]
 mod covergroup_queries;
+#[path = "classes/covergroup_real_bin_intervals.rs"]
+mod covergroup_real_bin_intervals;
+#[path = "classes/covergroup_real_bins.rs"]
+mod covergroup_real_bins;
 #[path = "classes/covergroup_sample_args.rs"]
 mod covergroup_sample_args;
 #[path = "classes/covergroup_sampling_event.rs"]
@@ -376,8 +398,16 @@ mod covergroup_sampling_event;
 mod factory_run_test;
 #[path = "classes/factory_typedef_chain.rs"]
 mod factory_typedef_chain;
+#[path = "classes/foreach_member_elem_packed_dims.rs"]
+mod foreach_member_elem_packed_dims;
 #[path = "classes/foreach_member_multidim.rs"]
 mod foreach_member_multidim;
+#[path = "classes/foreach_member_subarray_elem_bits.rs"]
+mod foreach_member_subarray_elem_bits;
+#[path = "classes/foreach_packed_member_param_range.rs"]
+mod foreach_packed_member_param_range;
+#[path = "classes/foreach_packed_member_single_dim.rs"]
+mod foreach_packed_member_single_dim;
 #[path = "classes/generate_and_class_parameters.rs"]
 mod generate_and_class_parameters;
 #[path = "classes/inherited_static_shared.rs"]
@@ -1136,6 +1166,14 @@ mod review_pr720_followups;
 mod class_param_local_width_681;
 #[path = "classes/class_param_sized_method_widths.rs"]
 mod class_param_sized_method_widths;
+#[path = "classes/class_param_formal_width_per_spec.rs"]
+mod class_param_formal_width_per_spec;
+#[path = "classes/class_param_typedef_chain.rs"]
+mod class_param_typedef_chain;
+#[path = "classes/member_new_specialization.rs"]
+mod member_new_specialization;
+#[path = "classes/class_param_width_paths.rs"]
+mod class_param_width_paths;
 #[path = "classes/randc_wide_699.rs"]
 mod randc_wide_699;
 
@@ -1317,3 +1355,78 @@ mod named_param_typedef_spec;
 mod scoped_vif_typedef_local;
 #[path = "classes/subroutine_actual_width_1256.rs"]
 mod subroutine_actual_width_1256;
+#[path = "classes/packed_member_foreach_1192.rs"]
+mod packed_member_foreach_1192;
+#[path = "classes/unpacked_struct_packed_member_1192.rs"]
+mod unpacked_struct_packed_member_1192;
+#[path = "classes/class_scope_type_widths_1273.rs"]
+mod class_scope_type_widths_1273;
+#[path = "classes/struct_handle_member_1192.rs"]
+mod struct_handle_member_1192;
+#[path = "classes/vif_formal_name_clash_1297.rs"]
+mod vif_formal_name_clash_1297;
+#[path = "classes/review_writeback_actual_forms.rs"]
+mod review_writeback_actual_forms;
+#[path = "classes/class_constraint_sharing_721.rs"]
+mod class_constraint_sharing_721;
+#[path = "classes/class_struct_array_member_patterns.rs"]
+mod class_struct_array_member_patterns;
+#[path = "classes/multidim_property_pattern_init.rs"]
+mod multidim_property_pattern_init;
+#[path = "classes/static_string_queue_percent_p.rs"]
+mod static_string_queue_percent_p;
+#[path = "classes/typename_specialized_property.rs"]
+mod typename_specialized_property;
+#[path = "classes/queue_row_name_collision.rs"]
+mod queue_row_name_collision;
+#[path = "classes/rand_srandom_reseed_repeats.rs"]
+mod rand_srandom_reseed_repeats;
+#[path = "classes/review_rand_srandom_streams.rs"]
+mod review_rand_srandom_streams;
+#[path = "classes/class_row_replication_once.rs"]
+mod class_row_replication_once;
+#[path = "classes/randomize_signed_modulo_elements.rs"]
+mod randomize_signed_modulo_elements;
+
+#[path = "classes/inherited_packed_typedef_width.rs"]
+mod inherited_packed_typedef_width;
+
+#[path = "classes/waiting_vif_formal_name_reuse_1478.rs"]
+mod waiting_vif_formal_name_reuse_1478;
+
+#[path = "classes/blocking_task_super_nested_module.rs"]
+mod blocking_task_super_nested_module;
+
+#[path = "classes/static_collection_initializers.rs"]
+mod static_collection_initializers;
+
+#[path = "classes/nested_member_elem_write.rs"]
+mod nested_member_elem_write;
+
+#[path = "classes/imported_enum_over_unit_parameter.rs"]
+mod imported_enum_over_unit_parameter;
+
+#[path = "classes/property_pattern_element_context.rs"]
+mod property_pattern_element_context;
+
+#[path = "classes/factory_specialization_in_child.rs"]
+mod factory_specialization_in_child;
+
+#[path = "classes/class_collection_member_index_write.rs"]
+mod class_collection_member_index_write;
+
+#[path = "classes/class_scoped_blocking_task.rs"]
+mod class_scoped_blocking_task;
+#[path = "classes/class_array_packed_member_select.rs"]
+mod class_array_packed_member_select;
+
+#[path = "classes/param_static_collections.rs"]
+mod param_static_collections;
+
+#[path = "classes/inherited_packed_typedef_cousins.rs"]
+mod inherited_packed_typedef_cousins;
+
+#[path = "classes/indexed_compare_dispatch.rs"]
+mod indexed_compare_dispatch;
+#[path = "classes/static_collection_member_scope.rs"]
+mod static_collection_member_scope;

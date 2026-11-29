@@ -1,12 +1,97 @@
 //! Regression tests for bytecode compilation and lowering.
 use super::*;
 
+/// IEEE 1800-2023 §13.4.2: a bare callee with an instance-qualified twin
+/// cannot borrow the top declaration's external names during inlining.
+#[test]
+fn function_scope_index_matches_suffix_guard_and_resets_with_table() {
+    let (_, module) = xezim_core::parse_and_elaborate_multi(
+        &["module top; function int calc(); calc = 1; endfunction endmodule".into()],
+        Some("top"),
+        &[],
+        &[],
+        &[],
+    )
+    .expect("elaborate function template");
+    let fd = module.functions.get("calc").expect("calc declaration");
+    let functions: HashMap<_, _> = [
+        "calc",
+        "u.calc",
+        "u.nested.calc",
+        "u.pkg::calc",
+        "u.calc_suffix",
+        "u.calc2",
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), fd.clone()))
+    .collect();
+    let empty = HashMap::default();
+    let index = FunctionScopeIndex::new(&functions);
+    let empty_index = FunctionScopeIndex::new(&empty);
+    assert_eq!(index.qualified_leaf_count(), 4);
+    let signals = NameMap::default();
+    let arrays = HashMap::default();
+    let widths = HashMap::default();
+    let mut compiler = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    assert!(!compiler.callee_ext_reads_ok("calc"));
+    assert!(compiler.callee_ext_reads_ok("u.calc"));
+    compiler.set_functions(&functions);
+    let names = ["", "calc", "calc2", "calc_suffix", "pkg::calc", "other", "u.calc"];
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| compiler.callee_ext_reads_ok(name))
+        .collect();
+    assert_eq!(expected, [true, false, false, false, false, true, true]);
+    compiler.set_function_scope_index(&index);
+    for (name, expected) in names.into_iter().zip(expected) {
+        assert_eq!(compiler.callee_ext_reads_ok(name), expected, "{name}");
+    }
+    compiler.set_functions(&empty);
+    assert!(compiler.function_scope_index.is_none());
+    assert!(compiler.callee_ext_reads_ok("calc"));
+    compiler.set_function_scope_index(&index);
+    assert!(!compiler.callee_ext_reads_ok("calc"));
+    compiler.set_function_scope_index(&empty_index);
+    assert!(compiler.callee_ext_reads_ok("calc"));
+}
+
+#[test]
+fn function_scope_index_preserves_method_fact_cache() {
+    let (_, module) = xezim_core::parse_and_elaborate_multi(
+        &["module top; function int calc(); calc = 1; endfunction endmodule".into()],
+        Some("top"),
+        &[],
+        &[],
+        &[],
+    )
+    .expect("elaborate function template");
+    let fd = module.functions.get("calc").expect("calc declaration");
+    let functions: HashMap<_, _> = [("calc".into(), fd.clone()), ("u.calc".into(), fd.clone())]
+        .into_iter()
+        .collect();
+    let index = FunctionScopeIndex::new(&functions);
+    let signals = NameMap::default();
+    let arrays = HashMap::default();
+    let widths = HashMap::default();
+    let mut compiler = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    let admission = std::rc::Rc::new(MethodAdmission::default());
+    compiler.method_admission = Some(admission.clone());
+    compiler.set_function_scope_index(&index);
+    assert!(!compiler.callee_ext_reads_ok("calc"));
+    assert!(compiler.callee_ext_reads_ok("other"));
+    assert!(compiler.callee_ext_reads_ok("u.calc"));
+    let facts = admission.fn_facts.ext_reads_ok.borrow();
+    assert_eq!(facts.get("calc"), Some(&false));
+    assert_eq!(facts.get("other"), Some(&true));
+    assert!(!facts.contains_key("u.calc"));
+}
+
 #[test]
 fn concrete_typedef_kinds_keep_scopes_and_runtime_type_parameters() {
     use crate::ast::types::{DataType as D, IntegerAtomType as A, TypeName};
     let span = crate::ast::Span::dummy();
     let alias = |name: &str| D::TypeReference {
-        name: TypeName {
+        name: Box::new(TypeName {
             scopes: vec![],
             name: crate::ast::Identifier {
                 name: name.into(),
@@ -14,7 +99,7 @@ fn concrete_typedef_kinds_keep_scopes_and_runtime_type_parameters() {
             },
             span,
             bound: Default::default(),
-        },
+        }),
         dimensions: vec![],
         type_args: vec![],
         span,
@@ -263,24 +348,35 @@ fn constant_branch_lowering_preserves_acceleration_and_case_equality_guard() {
         assert_eq!(ts.insns.len(), 3);
         assert_eq!(ts.tsx, kind == BinOpConstKind::Eq);
         // The existing signed widening, X/Z, fill, and wide-constant
-        // admission rules must also govern the fused form.
+        // admission rules must also govern the fused form. For CaseEq against
+        // a narrow X/Z constant (`x === 8'bx`), a clean 2-state value never
+        // matches, so it lowers to Const(0)+Jmp with `tsx == false` (X inputs
+        // still bail to the 4-state VM).
         for k in [
             Value::all_x(8),
             Value::all_z(8),
             Value::from_u128(1 << 80, 96),
         ] {
             let mut cb = cb.clone();
+            let narrow_xz_case_eq =
+                kind == BinOpConstKind::CaseEq && k.has_xz() && k.width <= 64;
             cb.instructions[1] = Insn::CmpBranchConst(kind, 0, Box::new(k), 1, 3);
-            assert!(
-                lower_two_state(
-                    &cb,
-                    &[8, 8],
-                    &[false, false],
-                    &[false, false],
-                    &HashMap::default()
-                )
-                .is_none()
+            let res = lower_two_state(
+                &cb,
+                &[8, 8],
+                &[false, false],
+                &[false, false],
+                &HashMap::default(),
             );
+            if narrow_xz_case_eq {
+                let ts = res.expect("narrow X/Z CaseEq lowers with 2-state guard");
+                assert!(ts.has_ctrl);
+                assert!(!ts.tsx);
+                assert!(matches!(ts.insns[1], TsInsn::Const { d: 1, v: 0 }));
+                assert!(matches!(ts.insns[2], TsInsn::Jmp { t: 4 }));
+            } else {
+                assert!(res.is_none());
+            }
         }
         let mut cb = cb.clone();
         let mut k = Value::from_u64(3, 16);
@@ -721,7 +817,7 @@ fn genuine_array_shapes_do_not_resolve_as_flattened_signals() {
     assert_eq!(compiler.flattened_outer_const_signal_id(&expr), None);
 
     let arrays: HashMap<String, (i64, i64, u32)> = HashMap::default();
-    let mut packed_elem_widths: HashMap<String, u32> = HashMap::default();
+    let mut packed_elem_widths: xezim_core::shared_names::SharedNameMap<u32> = Default::default();
     packed_elem_widths.insert("flat".to_owned(), 32);
     let mut compiler = BytecodeCompiler::new(&signals, &[false], &[160], &arrays, &widths);
     compiler.set_packed_elem_widths(&packed_elem_widths);

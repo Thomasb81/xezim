@@ -634,12 +634,34 @@ pub enum TsInsn {
         lo: u32,
         v: u8,
     },
+    /// Non-blocking twin of `RangeFillXW` (e.g. `q <= {W{1'bx}}` in SRAM models).
+    RangeFillNbaXW {
+        sig: u32,
+        hi: u32,
+        lo: u32,
+        v: u8,
+    },
     /// Blocking store of a folded 4-state constant (`y = 'x;`). `v`/`x` are
     /// the raw value/xz planes, already masked to the assigned width.
     ConstStoreX {
         sig: u32,
         v: u64,
         x: u64,
+    },
+    /// Non-blocking store of a folded 4-state constant (`q <= 32'bx;`).
+    ConstStoreNbaX(Box<TsRangeStoreX>),
+    /// Reduction XOR on a narrow register (`^x`, 1-bit parity).
+    RedXor {
+        d: u16,
+        s: u16,
+    },
+    /// Unsigned modulo on narrow registers (`a % b`); bails on `b == 0`
+    /// (4-state yields all-X).
+    Mod {
+        d: u16,
+        a: u16,
+        b: u16,
+        mask: u64,
     },
     /// Partial-range counterpart (`y[hi:lo] = 'x;`).
     RangeStoreX(Box<TsRangeStoreX>),
@@ -1161,6 +1183,7 @@ pub fn ts_read_masks(insns: &[TsInsn], widths: &[u32]) -> Option<(Vec<(u32, u64)
             | TsInsn::RangeStoreDyn { sig, .. }
             | TsInsn::RangeStoreNbaDyn { sig, .. }
             | TsInsn::RangeFillXW { sig, .. }
+            | TsInsn::RangeFillNbaXW { sig, .. }
             | TsInsn::ConstStoreX { sig, .. }
             | TsInsn::Store { sig, .. }
             | TsInsn::StoreNba { sig, .. }
@@ -1175,7 +1198,9 @@ pub fn ts_read_masks(insns: &[TsInsn], widths: &[u32]) -> Option<(Vec<(u32, u64)
             | TsInsn::WStoreNba { sig, .. }
             | TsInsn::WRangeStore { sig, .. }
             | TsInsn::WRangeStoreNba { sig, .. } => writes.push(*sig),
-            TsInsn::RangeStoreX(p) | TsInsn::RangeStoreXW(p) => writes.push(p.sig),
+            TsInsn::RangeStoreX(p) | TsInsn::RangeStoreXW(p) | TsInsn::ConstStoreNbaX(p) => {
+                writes.push(p.sig)
+            }
             // A save snapshots a signal the stream is about to store, for
             // the undo after a bail: not an input.
             TsInsn::SaveSig { .. } | TsInsn::SaveSigW { .. } => {}
@@ -1232,6 +1257,8 @@ pub fn ts_read_masks(insns: &[TsInsn], widths: &[u32]) -> Option<(Vec<(u32, u64)
             | TsInsn::CaseJmp { .. }
             | TsInsn::CaseMaskJmp { .. }
             | TsInsn::RedOr { .. }
+            | TsInsn::RedXor { .. }
+            | TsInsn::Mod { .. }
             | TsInsn::WRedOr { .. }
             | TsInsn::WRedAnd { .. }
             | TsInsn::RedAnd { .. }
@@ -1987,6 +2014,7 @@ fn ts_for_each_reg_def(ins: &Insn, mut f: impl FnMut(RegId)) {
         }
         Insn::EvalExprFallback(_, d, _)
         | Insn::LoadDynElem(d, _, _)
+        | Insn::QueuePop(d, ..)
         | Insn::Format(d, _)
         | Insn::StrOp(d, _, _) => f(*d),
         _ => {}
@@ -2459,6 +2487,8 @@ pub fn lower_two_state(
                     | Insn::Move(..)
                     | Insn::BlockingAssign(..)
                     | Insn::BlockingAssignRange(..)
+                    | Insn::NbaAssign(..)
+                    | Insn::NbaAssignRange(..)
                     | Insn::CasezEq(..)
                     | Insn::CasexEq(..)
             )
@@ -2843,7 +2873,10 @@ pub fn lower_two_state(
                     }
                 });
             }
-            Insn::BitXor(d, a, b) | Insn::BitAnd(d, a, b) | Insn::BitOr(d, a, b) => {
+            Insn::BitXor(d, a, b)
+            | Insn::BitXnor(d, a, b)
+            | Insn::BitAnd(d, a, b)
+            | Insn::BitOr(d, a, b) => {
                 let (wa, wb) = (rw[*a as usize]?, rw[*b as usize]?);
                 let (aw, bw) = (wa > 64, wb > 64);
                 if aw != bw {
@@ -2855,22 +2888,42 @@ pub fn lower_two_state(
                 if both_sg && wa != wb && (if wa < wb { mn!(*a) } else { mn!(*b) }) {
                     gate!("signed widening (bitop)");
                 }
-                def!(rw, *d, wa.max(wb));
+                let w = wa.max(wb);
+                if aw && w > 512 {
+                    gate!("wide bitop >512b");
+                }
+                def!(rw, *d, w);
                 sg[*d as usize] = both_sg;
                 let (d, a, b) = (*d as u16, *a as u16, *b as u16);
-                out.push(if aw {
+                if aw {
                     match insn {
-                        Insn::BitXor(..) => TsInsn::WXor { d, a, b },
-                        Insn::BitAnd(..) => TsInsn::WAnd { d, a, b },
-                        _ => TsInsn::WOr { d, a, b },
+                        Insn::BitXor(..) => out.push(TsInsn::WXor { d, a, b }),
+                        Insn::BitXnor(..) => {
+                            out.push(TsInsn::WXor { d, a, b });
+                            out.push(TsInsn::WNot {
+                                d,
+                                s: d,
+                                w: w as u16,
+                            });
+                        }
+                        Insn::BitAnd(..) => out.push(TsInsn::WAnd { d, a, b }),
+                        _ => out.push(TsInsn::WOr { d, a, b }),
                     }
                 } else {
                     match insn {
-                        Insn::BitXor(..) => TsInsn::Xor { d, a, b },
-                        Insn::BitAnd(..) => TsInsn::And { d, a, b },
-                        _ => TsInsn::Or { d, a, b },
+                        Insn::BitXor(..) => out.push(TsInsn::Xor { d, a, b }),
+                        Insn::BitXnor(..) => {
+                            out.push(TsInsn::Xor { d, a, b });
+                            out.push(TsInsn::Not {
+                                d,
+                                s: d,
+                                mask: ts_mask(w),
+                            });
+                        }
+                        Insn::BitAnd(..) => out.push(TsInsn::And { d, a, b }),
+                        _ => out.push(TsInsn::Or { d, a, b }),
                     }
-                });
+                }
             }
             Insn::BitNot(d, s) => {
                 let w = rw[*s as usize]?;
@@ -3119,6 +3172,26 @@ pub fn lower_two_state(
                     gate!("unsupported constant comparison");
                 }
                 let w = narrow_reg!(rw, *s, "wide operand (binop-const)");
+                // `x === 1'bx` (e.g. SRAM `if (^addr === 1'bx)`): on a clean
+                // two-state register, a case-equality against a constant with
+                // X/Z bits is ALWAYS 0. Marking `has_case_eq` keeps `tsx` off
+                // so an actual X input falls back to the 4-state VM.
+                if matches!(kind, BinOpConstKind::CaseEq)
+                    && k.has_xz()
+                    && !k.is_real
+                    && !k.is_fill
+                    && k.width <= 64
+                    && xfill[*s as usize].is_none()
+                {
+                    has_case_eq = true;
+                    def!(rw, *d, 1);
+                    rc[*d as usize] = Some(0);
+                    out.push(TsInsn::Const { d: *d as u16, v: 0 });
+                    if let Insn::CmpBranchConst(_, _, _, _, t) = insn {
+                        out.push(TsInsn::Jmp { t: *t });
+                    }
+                    continue;
+                }
                 let v = clean_const(k)?;
                 let both_sg = sg[*s as usize] && k.is_signed;
                 if both_sg && w < k.width && mn!(*s) {
@@ -3480,6 +3553,32 @@ pub fn lower_two_state(
                     }
                 });
             }
+            Insn::ReduceXor(d, src) => {
+                let sw = narrow_reg!(rw, *src, "wide operand (redxor)");
+                let _ = sw;
+                def!(rw, *d, 1);
+                out.push(TsInsn::RedXor {
+                    d: *d as u16,
+                    s: *src as u16,
+                });
+            }
+            Insn::Mod(d, a, b) => {
+                let (wa, wb) = (
+                    narrow_reg!(rw, *a, "wide operand (mod)"),
+                    narrow_reg!(rw, *b, "wide operand (mod)"),
+                );
+                if sg[*a as usize] && sg[*b as usize] {
+                    gate!("signed mod");
+                }
+                let w = wa.max(wb);
+                def!(rw, *d, w);
+                out.push(TsInsn::Mod {
+                    d: *d as u16,
+                    a: *a as u16,
+                    b: *b as u16,
+                    mask: ts_mask(w),
+                });
+            }
             // A signed tag on a narrow register: the LoadSignalSigned
             // treatment — an unsigned bit pattern marked in `sg`, which the
             // consumers that care (`mn!`) test. `int` loop counters produce
@@ -3493,6 +3592,8 @@ pub fn lower_two_state(
             }
             // Two-state registers hold no X/Z: nothing to drop.
             Insn::DropXz(_) => {}
+            // Nor reals: real signals and real constants gate above.
+            Insn::RealToInt(_) => {}
             // A copy with the Resize arm's narrow rules folded in.
             Insn::MoveResize(d, s, w) => {
                 let cur = rw[*s as usize]?;
@@ -3965,6 +4066,19 @@ pub fn lower_two_state(
                 if sig >= signal_widths.len() || signal_real[sig] {
                     gate!("nba dest oob/real");
                 }
+                if let Some((v, _)) = xfill[*r as usize] {
+                    if signal_widths[sig] != *w || *w == 0 {
+                        gate!("x-fill nba dest shape");
+                    }
+                    side_effects = true;
+                    out.push(TsInsn::RangeFillNbaXW {
+                        sig: sig as u32,
+                        hi: *w - 1,
+                        lo: 0,
+                        v,
+                    });
+                    continue;
+                }
                 if let Some(bit) = wfill[*r as usize] {
                     if signal_widths[sig] != *w || *w == 0 {
                         gate!("fill dest shape");
@@ -3981,6 +4095,21 @@ pub fn lower_two_state(
                 let Some(cw) = rw[*r as usize] else {
                     gate!("untracked source (nba)");
                 };
+                if let Some((v, x)) = xc[*r as usize] {
+                    if signal_widths[sig] != *w || *w == 0 || *w > 64 {
+                        gate!("x-const nba dest shape");
+                    }
+                    let m = ts_mask(cw.min(*w));
+                    side_effects = true;
+                    out.push(TsInsn::ConstStoreNbaX(Box::new(TsRangeStoreX {
+                        sig: sig as u32,
+                        hi: *w - 1,
+                        lo: 0,
+                        v: v & m,
+                        x: x & m,
+                    })));
+                    continue;
+                }
                 if *w > 64 {
                     if *w > 512 || cw != *w || signal_signed[sig] {
                         gate!("wide nba dest shape");
@@ -4437,7 +4566,9 @@ pub fn lower_two_state(
                 | TsInsn::RangeStoreDyn { .. }
                 | TsInsn::RangeStoreNbaDyn { .. }
                 | TsInsn::RangeFillXW { .. }
+                | TsInsn::RangeFillNbaXW { .. }
                 | TsInsn::ConstStoreX { .. }
+                | TsInsn::ConstStoreNbaX(..)
                 | TsInsn::RangeStoreX(..)
                 | TsInsn::RangeStoreW { .. }
                 | TsInsn::RangeStoreNbaW { .. }
@@ -4549,6 +4680,7 @@ pub fn lower_two_state(
             | TsInsn::RangeStoreDyn { sig, .. }
             | TsInsn::RangeStoreNbaDyn { sig, .. }
             | TsInsn::RangeFillXW { sig, .. }
+            | TsInsn::RangeFillNbaXW { sig, .. }
             | TsInsn::RangeStoreNbaW { sig, .. }
             | TsInsn::RangeFillW { sig, .. }
             | TsInsn::RangeFillNbaW { sig, .. }
@@ -4556,7 +4688,9 @@ pub fn lower_two_state(
             | TsInsn::WRangeStoreNba { sig, .. }
             | TsInsn::WStore { sig, .. }
             | TsInsn::WStoreNba { sig, .. } => writes.push(*sig),
-            TsInsn::RangeStoreX(p) | TsInsn::RangeStoreXW(p) => writes.push(p.sig),
+            TsInsn::RangeStoreX(p) | TsInsn::RangeStoreXW(p) | TsInsn::ConstStoreNbaX(p) => {
+                writes.push(p.sig)
+            }
             TsInsn::NbaFromElem(op) | TsInsn::WNbaFromElem(op) => writes.push(op.dst),
             TsInsn::ElemStoreNbaFromSig(f) => {
                 let op = &f.op;

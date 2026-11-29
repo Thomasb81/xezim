@@ -30,7 +30,9 @@ impl Simulator {
     /// A select on the leaf (`g[0].u.c[0]`, `g[0].u.c[2:1]`) stays a select
     /// of the folded name, the shape `u.c[0]` already has.
     pub(super) fn fold_indexed_hier_path(&self, e: &Expression) -> Option<Expression> {
-        if let Some(flat) = self.indexed_hier_flat_name(e) {
+        // A constant unpacked select can name a stored scalar leaf. Resolve
+        // the complete path first, then peel any remaining packed selects.
+        if let Some(flat) = self.constant_selected_storage(e) {
             return Some(Self::flat_name_ident(flat, e.span));
         }
         let (ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. }) = &e.kind else {
@@ -42,6 +44,165 @@ impl Simulator {
             **expr = base;
         }
         Some(out)
+    }
+
+    pub(super) fn constant_selected_storage(&self, expr: &Expression) -> Option<String> {
+        self.selected_path_storage(expr, false)
+    }
+
+    /// §25.5: normalize an indexed interface instance's modport member
+    /// before building the dependency of a port connection (#1602 H09).
+    pub(super) fn indexed_modport_member(&self, expr: &Expression) -> Option<Expression> {
+        if self.modport_names.is_empty() {
+            return None;
+        }
+        let rooted_select = matches!(&expr.kind, ExprKind::Ident(h)
+            if h.root.as_deref() == Some("$root")
+                && h.path.iter().rev().skip(1).any(|seg| !seg.selects.is_empty()));
+        if !rooted_select && !Self::select_entered_member_shape(expr) {
+            return None;
+        }
+        let name = self.selected_path_storage(expr, true)?;
+        Some(Self::flat_name_ident(name, expr.span))
+    }
+
+    fn selected_path_storage(&self, expr: &Expression, modport: bool) -> Option<String> {
+        fn append(
+            e: &Expression,
+            module: &ElaboratedModule,
+            name: &mut String,
+            selected: &mut bool,
+        ) -> Option<()> {
+            use std::fmt::Write;
+            let index = |name: &mut String, sel: &Expression| {
+                let i =
+                    super::elaborate::const_eval_i64_with_params(sel, Some(&module.parameters))?;
+                write!(name, "[{i}]").ok()
+            };
+            match &e.kind {
+                ExprKind::Ident(h) => {
+                    let rooted = h.root.as_deref() == Some("$root");
+                    if rooted {
+                        name.push_str("$root.");
+                    } else if h.root.is_some() {
+                        return None;
+                    }
+                    // Port substitution can mark an explicitly rooted path
+                    // whose first segment already spells out `$root`.
+                    let skip_root = usize::from(
+                        rooted && h.path.first().is_some_and(|s| s.name.name == "$root"),
+                    );
+                    for (i, seg) in h.path[skip_root..].iter().enumerate() {
+                        if i != 0 {
+                            name.push('.');
+                        }
+                        name.push_str(&seg.name.name);
+                        for sel in &seg.selects {
+                            index(name, sel)?;
+                            *selected = true;
+                        }
+                    }
+                }
+                ExprKind::MemberAccess { expr, member } => {
+                    append(expr, module, name, selected)?;
+                    name.push('.');
+                    name.push_str(&member.name);
+                }
+                ExprKind::Index { expr, index: sel } => {
+                    append(expr, module, name, selected)?;
+                    index(name, sel)?;
+                    *selected = true;
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        let mut path = String::new();
+        let mut selected = false;
+        append(expr, &self.module, &mut path, &mut selected)?;
+        if !selected {
+            return None;
+        }
+        let rooted = path.strip_prefix("$root.");
+        let name = rooted.unwrap_or(&path);
+        if modport {
+            let name = name
+                .strip_prefix(&self.module.name)
+                .and_then(|tail| tail.strip_prefix('.'))
+                .unwrap_or(name);
+            let stored = self.strip_modport_segments(name)?;
+            return self
+                .signal_name_to_id
+                .contains_key(&stored)
+                .then_some(stored);
+        }
+        let stored = if rooted.is_none() && self.signal_name_to_id.contains_key(name) {
+            name
+        } else {
+            let short = name.strip_prefix(&self.module.name)?.strip_prefix('.')?;
+            self.signal_name_to_id.get(short)?;
+            short
+        };
+        // Ordinary arrays need their selectors for packed bounds and element
+        // types. An indexed scope or an unpacked struct member instead names
+        // a separately stored leaf, which a delayed write needs to address.
+        let (owner, _) = stored.rsplit_once('.')?;
+        (owner.contains(']') || self.module.struct_members.contains_key(owner))
+            .then(|| stored.to_string())
+    }
+
+    fn fold_indexed_modport_reads(&self, expr: &mut Expression) {
+        if let Some(folded) = self.indexed_modport_member(expr) {
+            *expr = folded;
+            return;
+        }
+        match &mut expr.kind {
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Paren(operand)
+            | ExprKind::MemberAccess { expr: operand, .. } => {
+                self.fold_indexed_modport_reads(operand);
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index {
+                expr: left,
+                index: right,
+            }
+            | ExprKind::Range(left, right) => {
+                self.fold_indexed_modport_reads(left);
+                self.fold_indexed_modport_reads(right);
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                for part in [condition, then_expr, else_expr] {
+                    self.fold_indexed_modport_reads(part);
+                }
+            }
+            ExprKind::RangeSelect { expr, left, right, .. } => {
+                for part in [expr, left, right] {
+                    self.fold_indexed_modport_reads(part);
+                }
+            }
+            ExprKind::Replication { count, exprs } => {
+                self.fold_indexed_modport_reads(count);
+                for part in exprs {
+                    self.fold_indexed_modport_reads(part);
+                }
+            }
+            ExprKind::Concatenation(parts)
+            | ExprKind::Call { args: parts, .. }
+            | ExprKind::SystemCall { args: parts, .. } => {
+                for part in parts {
+                    self.fold_indexed_modport_reads(part);
+                }
+            }
+            ExprKind::NamedArg { expr: Some(value), .. } => {
+                self.fold_indexed_modport_reads(value);
+            }
+            _ => {}
+        }
     }
 
     /// An `Ident` whose single segment is already the fully-qualified stored
@@ -65,19 +226,6 @@ impl Simulator {
             }),
             span,
         )
-    }
-
-    /// The stored (`signal_name_to_id`) name a hierarchical path stands for
-    /// when that path enters a scope through an INDEX, or `None` for any
-    /// other shape.
-    pub(super) fn indexed_hier_flat_name(&self, e: &Expression) -> Option<String> {
-        // A plain `u.sig` already folds upstream, and a select on the LAST
-        // segment (`u.sig[2]`) is an ordinary leaf select that compiles
-        // today; only a scope ENTERED through a select needs this.
-        if !matches!(e.kind, ExprKind::MemberAccess { .. }) {
-            return None;
-        }
-        self.select_entered_stored_name(e)
     }
 
     /// #1108, §9.4.2: an element of an unpacked array in a scope entered
@@ -144,7 +292,10 @@ impl Simulator {
             match &cur.kind {
                 ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => cur = expr,
                 ExprKind::MemberAccess { expr, .. } => {
-                    return matches!(expr.kind, ExprKind::Index { .. });
+                    if matches!(expr.kind, ExprKind::Index { .. }) {
+                        return true;
+                    }
+                    cur = expr;
                 }
                 // The same path as one identifier whose scope segment
                 // carries the select (`foreach (lane[0].payload[i])`).
@@ -218,7 +369,9 @@ impl Simulator {
         base: &Expression,
         member: &crate::ast::Identifier,
     ) -> Option<Expression> {
-        if !matches!(base.kind, ExprKind::Index { .. }) || !self.has_indexed_scopes() {
+        if !self.has_indexed_scopes()
+            || !(matches!(base.kind, ExprKind::Index { .. }) || Self::select_entered_member_shape(base))
+        {
             return None;
         }
         let flat = self.select_entered_array_name(base, member)?;
@@ -283,11 +436,11 @@ impl Simulator {
             name: member.clone(),
             selects: Vec::new(),
         });
-        if path.len() > 1
-            && !self.module.name.is_empty()
-            && path[0].selects.is_empty()
-            && path[0].name.name == self.module.name
-        {
+        let rooted = path.len() > 1 && path[0].name.name == "$root";
+        if rooted {
+            path.remove(0);
+        }
+        if path.len() > 1 && path[0].selects.is_empty() && path[0].name.name == self.module.name {
             path.remove(0);
         }
         let hier = crate::ast::expr::HierarchicalIdentifier {
@@ -299,15 +452,22 @@ impl Simulator {
             bound: crate::ast::binding::Bound::UNSET,
         };
         let flat = Self::resolve_hier_name_static(&hier, &self.module);
-        let is_array = |n: &str| {
+        // §23.3.2, §7.4: a selected instance can contain a scalar or
+        // packed vector as well as an unpacked array. Use its registered
+        // storage so further selects keep that signal's packed geometry.
+        let has_storage = |n: &str| {
             self.module.arrays.contains_key(n)
                 || self.module.arrays_2d.contains_key(n)
                 || self.module.arrays_nd.contains_key(n)
+                || self.signal_name_to_id.contains_key(n)
         };
-        if is_array(&flat) {
+        if has_storage(&flat) {
             return Some(flat);
         }
-        self.hint_scoped(&flat).filter(|s| is_array(s))
+        if rooted {
+            return None;
+        }
+        self.hint_scoped(&flat).filter(|s| has_storage(s))
     }
 
     /// Flatten `a`, `a.b`, `a[0].b`, `a[0].b[1]` into segments, pushing an
@@ -364,7 +524,7 @@ impl Simulator {
             && self.sdf_delays.is_empty()
             // Region fusion (XEZIM_REGIONS) rewrites the entry list; a cache
             // written under one setting must not be replayed under the other.
-            && !matches!(std::env::var("XEZIM_REGIONS").as_deref(), Ok("1"))
+            && !matches!(std::env::var("XEZIM_REGIONS").as_deref(), Ok("1" | "shared"))
             // Vector coalescing also rewrites the entry list and remains an
             // opt-in experiment, so keep its prepared form out of the shared
             // cache until the mode becomes part of the cache key.
@@ -482,6 +642,7 @@ impl Simulator {
                 return false;
             }
         }
+        self.comb_writer_index = None;
         self.comb_entries = cache.entries;
         self.ts_comb.clear();
         self.comb_dep_offsets = cache.dep_offsets;
@@ -644,44 +805,12 @@ impl Simulator {
         // 4 GB. Streaming drain releases per-CA allocations as we iterate.
         let cas = std::mem::take(&mut self.module.continuous_assigns);
         let pending_ca = std::mem::take(&mut self.module.pending_cont_assign);
-        // §10.6.2: a whole-ARRAY continuous assign (`assign dst = src;` between
-        // unpacked arrays) has no single signal to drive — the ELEMENTS are the
-        // signals — so it compiled to a phantom scalar and silently drove
-        // nothing, leaving `dst` x for the whole run. Elaboration expands the
-        // module-scope ones, but a SUB-MODULE's assigns arrive here as
-        // `pending_cont_assign` and never pass through that path, so expand
-        // them at the one point every continuous assign is guaranteed to cross.
-        // The array table is snapshotted because the loop below needs `&mut
-        // self`; it is names→ranges only, not ASTs.
-        let arrays_snapshot = self.module.arrays.clone();
-        let arrays_2d_snapshot = self.module.arrays_2d.clone();
-        let params_snapshot = self.module.parameters.clone();
-        let descending_snapshot = self.module.descending_arrays.clone();
-        let decl_dims_snapshot = self.module.unpacked_decl_dims.clone();
-        // §23.9/§6.10: a HIERARCHICAL continuous assign can target a
-        // sub-instance INPUT PORT (`assign uut.mid.core.i_clk = tb_clk;`
-        // with the port chain above unconnected). Identity port connects
-        // collapse by SUBSTITUTION, and different readers may have bound at
-        // DIFFERENT levels of the chain (the deep flop's clock bound one
-        // level up). Fan the drive out to EVERY name in the alias chain so
-        // all of them stay coherent. Width-guarded; chains are short and
-        // hierarchy overrides rare, so the duplication is negligible.
-        let alias_snapshot = self.module.port_aliases.clone();
-        let alias_widths: HashMap<String, u32> = alias_snapshot
-            .iter()
-            .flat_map(|(k, v)| [k.clone(), v.clone()])
-            .filter_map(|n| {
-                self.module
-                    .signals
-                    .get(&n)
-                    .map(|sig| (n.clone(), sig.width))
-            })
-            .collect();
         // Hoisted out of the loop to reuse capacity across iterations.
         // Avoids ~2 × N HashMap allocs/drops where N = cont_assign count
         // (63K on c906, 501K on c910). Clear() preserves the bucket array.
         let mut reads: HashSet<String> = HashSet::default();
         let mut writes: HashSet<String> = HashSet::default();
+        let mut t0_effects = super::time0_effects::Time0Effects::default();
         let mut ca_compile_fail: HashMap<&'static str, usize> = HashMap::default();
         let mut ca_compile_fail_samples = 0usize;
         let cont_loop_t0 = std::time::Instant::now();
@@ -689,75 +818,128 @@ impl Simulator {
         // measurable at 150k assigns).
         let dump_ca_reads = std::env::var_os("XEZIM_DUMP_CA_READS").is_some();
         let dump_unresolved = std::env::var_os("XEZIM_DUMP_UNRESOLVED").is_some();
-        for mut ca in cas
+        // Reusable per-CA expansion buffers: borrowing `self.module` tables
+        // directly before each inner loop avoids cloning `port_aliases`,
+        // `parameters`, and unpacked-array maps (hundreds of MB on large
+        // fabrics) and eliminates 2x `vec![ca]` heap allocs per assign.
+        let mut expanded_parts: Vec<crate::compiler::elaborate::FullContinuousAssignment> =
+            Vec::new();
+        let mut expanded_cas: Vec<crate::compiler::elaborate::FullContinuousAssignment> =
+            Vec::new();
+        for raw_ca in cas
             .into_iter()
-            .chain(
-                pending_ca
-                    .into_iter()
-                    .map(|p| p.materialize(&params_snapshot)),
-            )
-            .flat_map(|ca| {
-                crate::compiler::elaborate::whole_array_assign_parts_dir_with_params(
-                    &ca.lhs,
-                    &ca.rhs,
-                    ca.delay,
-                    &arrays_snapshot,
-                    Some(&descending_snapshot),
-                    Some(&decl_dims_snapshot),
-                    Some(&params_snapshot),
-                )
-                .or_else(|| {
-                    crate::compiler::elaborate::whole_array_row_assign_parts(
-                        &ca.lhs,
-                        &ca.rhs,
-                        ca.delay,
-                        &arrays_snapshot,
-                        &arrays_2d_snapshot,
-                        &params_snapshot,
-                        Some(&descending_snapshot),
-                        Some(&decl_dims_snapshot),
-                    )
-                })
-                .or_else(|| {
-                    crate::compiler::elaborate::slice_array_assign_parts(
-                        &ca.lhs,
-                        &ca.rhs,
-                        ca.delay,
-                        &arrays_snapshot,
-                        Some(&descending_snapshot),
-                        Some(&decl_dims_snapshot),
-                        &params_snapshot,
-                    )
-                })
-                .or_else(|| {
-                    Self::row_pattern_assign_parts(&ca, &decl_dims_snapshot, &params_snapshot)
-                })
-                .unwrap_or_else(|| vec![ca])
-            })
-            .flat_map(|ca| {
+            .map(Ok)
+            .chain(pending_ca.into_iter().map(Err))
+        {
+            let mut raw_ca = match raw_ca {
+                Ok(c) => c,
+                Err(p) => p.materialize(&self.module.parameters),
+            };
+            expanded_parts.clear();
+            if let crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, .. } = &raw_ca
+                && !self.module.unpacked_decl_dims.contains_key(lhs.as_str())
+                && !self.module.arrays.contains_key(lhs.as_str())
+                && !self.module.arrays_2d.contains_key(lhs.as_str())
+            {
+                expanded_parts.push(raw_ca.into_full());
+            } else {
+                // §10.6.2 / §10.10: expand whole-array / row / slice / pattern /
+                // concat unpacked-array assigns using borrowed module tables.
+                raw_ca.make_full_mut();
+                let expanded = {
+                    let f = raw_ca.as_full().expect("promoted to Full above");
+                    let m = &self.module;
+                    let is_other_array = |n: &str| {
+                        m.dynamic_arrays.contains(n)
+                            || m.queue_vars.contains(n)
+                            || m.associative_arrays.contains_key(n)
+                    };
+                    let concat_tables = crate::compiler::elaborate::UnpackedArrayTables {
+                        arrays: &m.arrays,
+                        arrays_2d: &m.arrays_2d,
+                        arrays_nd: &m.arrays_nd,
+                        descending: &m.descending_arrays,
+                        decl_dims: &m.unpacked_decl_dims,
+                        params: &m.parameters,
+                        other_array: &is_other_array,
+                    };
+                    m.whole_array_driver_parts(&f.lhs, &f.rhs, f.delay, &m.unpacked_decl_dims)
+                        .or_else(|| {
+                            crate::compiler::elaborate::whole_array_row_assign_parts(
+                                &f.lhs,
+                                &f.rhs,
+                                f.delay,
+                                &m.arrays,
+                                &m.arrays_2d,
+                                &m.parameters,
+                                Some(&m.descending_arrays),
+                                Some(&m.unpacked_decl_dims),
+                            )
+                        })
+                        .or_else(|| {
+                            crate::compiler::elaborate::slice_array_assign_parts(
+                                &f.lhs,
+                                &f.rhs,
+                                f.delay,
+                                &m.arrays,
+                                Some(&m.descending_arrays),
+                                Some(&m.unpacked_decl_dims),
+                                &m.parameters,
+                            )
+                        })
+                        .or_else(|| {
+                            Self::row_pattern_assign_parts(
+                                m,
+                                &raw_ca,
+                                &m.unpacked_decl_dims,
+                                &m.parameters,
+                            )
+                        })
+                        .or_else(|| {
+                            crate::compiler::elaborate::concat_array_assign_parts(
+                                &f.lhs,
+                                &f.rhs,
+                                f.delay,
+                                &concat_tables,
+                            )
+                        })
+                };
+                match expanded {
+                    Some(parts) => {
+                        for mut part in parts {
+                            part.inherit_driver_metadata(&raw_ca);
+                            expanded_parts.push(part.into_full());
+                        }
+                    }
+                    None => expanded_parts.push(raw_ca.into_full()),
+                }
+            }
+            expanded_cas.clear();
+            for ca in expanded_parts.drain(..) {
+                // §23.9/§6.10: a HIERARCHICAL continuous assign can target a
+                // sub-instance INPUT PORT (`assign uut.mid.core.i_clk = tb_clk;`
+                // with the port chain above unconnected). Fan the drive out to
+                // EVERY name in the alias chain so all of them stay coherent.
                 let chain: Option<Vec<String>> = match &ca.lhs.kind {
-                    // ONLY a user-written HIERARCHY REFERENCE (multi-segment
-                    // path `a.b.c`). Inlined port-connect assigns carry their
-                    // instance-scoped name as ONE dotted segment — fanning
-                    // those out would double-drive the parent net of every
-                    // identity connection in the design.
                     ExprKind::Ident(h)
                         if h.path.len() > 1 && h.path.iter().all(|s| s.selects.is_empty()) =>
                     {
                         let flat = Self::resolve_hier_name_static(h, &self.module);
-                        if flat.contains('.') && alias_snapshot.contains_key(&flat) {
-                            let w0 = alias_widths.get(&flat).copied();
+                        if flat.contains('.') && self.module.port_aliases.contains_key(&flat) {
+                            let w0 = self.module.signals.get(&flat).map(|sig| sig.width);
                             let mut names = vec![flat.clone()];
                             let mut cur = flat;
                             for _ in 0..64 {
-                                let Some(p) = alias_snapshot.get(&cur) else {
+                                let Some(p) = self.module.port_aliases.get(&cur) else {
                                     break;
                                 };
-                                if alias_widths.get(p).copied() != w0 || names.contains(p) {
+                                if self.module.signals.get(p.as_str()).map(|sig| sig.width) != w0
+                                    || names.iter().any(|n| n == p)
+                                {
                                     break;
                                 }
-                                names.push(p.clone());
-                                cur = p.clone();
+                                names.push(p.to_string());
+                                cur = p.to_string();
                             }
                             (names.len() > 1).then_some(names)
                         } else {
@@ -767,10 +949,9 @@ impl Simulator {
                     _ => None,
                 };
                 match chain {
-                    None => vec![ca],
-                    Some(names) => names
-                        .into_iter()
-                        .map(|n| {
+                    None => expanded_cas.push(ca),
+                    Some(names) => {
+                        for n in names {
                             let mut c = ca.clone();
                             c.lhs = Expression::new(
                                 ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
@@ -789,12 +970,12 @@ impl Simulator {
                                 }),
                                 ca.lhs.span,
                             );
-                            c
-                        })
-                        .collect(),
+                            expanded_cas.push(c);
+                        }
+                    }
                 }
-            })
-        {
+            }
+            for mut ca in expanded_cas.drain(..) {
             // §7.2: a member target written as a member access on a plain
             // name (`n.V`, the form the nettype pass emits for a struct net)
             // is the member's own leaf signal. Name it so before compiling:
@@ -837,9 +1018,19 @@ impl Simulator {
             if let Some(folded) = self.fold_indexed_hier_path(&ca.lhs) {
                 ca.lhs = folded;
             }
+            if !self.modport_names.is_empty() && self.has_indexed_scopes() {
+                self.fold_indexed_modport_reads(&mut ca.rhs);
+            }
             let explicit_delay = ca.delay;
             // Captured before `ca.lhs` may be moved into the CombItem below.
             let ca_span = ca.lhs.span;
+            // §10.3.2, §4.9.1: an assignment whose evaluation is observable
+            // waits for the time-0 start batch (see `time0_effects`).
+            let ca_time0_effects = {
+                let frame = super::time0_effects::T0Frame::expr();
+                self.t0_expr_has_effects(&ca.rhs, None, &frame, &mut t0_effects)
+                    || self.t0_expr_has_effects(&ca.lhs, None, &frame, &mut t0_effects)
+            };
             // Statement coverage counts this assignment's evaluations: keep it
             // on a form that runs a counter (compiled, or interpreted).
             let cov_counter = if self.code_cov.is_some() {
@@ -986,7 +1177,10 @@ impl Simulator {
                 // on the fast path.
                 let dst_real = self.signal_real.get(dst_id).copied().unwrap_or(false);
                 let src_real = self.signal_real.get(src_id).copied().unwrap_or(false);
-                if dst_real != src_real {
+                if dst_real != src_real
+                    || (dst_real && self.shortreal_signals.contains(&dst_id)
+                        && !self.shortreal_signals.contains(&src_id))
+                {
                     None
                 } else if width == self.signal_widths[src_id] {
                     if width <= 64 && delay == 0 {
@@ -1046,6 +1240,23 @@ impl Simulator {
                 })
                 .collect();
 
+            // An unpacked array element is its own net. Use its cell
+            // name for the delayed write, so it cannot be mistaken for a
+            // packed bit-select of the (nonexistent) array-wide net.
+            if (explicit_delay > 0 || ca.delay_fall().is_some() || ca.delay_off().is_some()
+                || ca.delay_exprs().is_some())
+                && let Some((base, indices)) = Self::const_elem_ref(&ca.lhs, &self.module)
+            {
+                let cell = scope_hint.as_ref().and_then(|scope| {
+                    let scoped = format!("{scope}.{base}");
+                    self.elem_cell(&scoped, &indices)
+                }).or_else(|| self.elem_cell(&base, &indices));
+                if let Some(id) = cell.filter(|&id| !is_packed_id(id)) {
+                    let span = ca.lhs.span;
+                    ca.lhs = super::property_initialization::prop_ident_expr(self.name_for_id(id));
+                    ca.lhs.span = span;
+                }
+            }
             // For bare-identifier LHS, compile the RHS and use BlockingAssign
             // (whole-signal write). For BitSelect/PartSelect/Concat LHS, use
             // compile_cont_assign_lhs which routes through compile_blocking_target
@@ -1118,8 +1329,8 @@ impl Simulator {
             // §28.16: primitive fall delays have already had the structural
             // delay-mode override applied. Keep that value when recording the
             // assignment's per-driver transition delays below.
-            if ca.gate_delay_fall.is_some()
-                && ca.delay_fall.is_some()
+            if ca.gate_delay_fall().is_some()
+                && ca.delay_fall().is_some()
                 && wids.len() == 1
                 && lhs_is_bare_ident
                 && self
@@ -1127,7 +1338,7 @@ impl Simulator {
                     .gate_fall_delays
                     .contains_key(self.name_for_id(wids[0]))
             {
-                ca.delay_fall = self.gate_fall_delay_by_id.get(&wids[0]).copied();
+                ca.set_delay_fall(self.gate_fall_delay_by_id.get(&wids[0]).copied());
             }
             // Try fused-gate fast path first: recognizes yosys patterns like
             // `assign d[0] = a & b` or `assign d[0] = ~(a & b)` — executes
@@ -1136,7 +1347,7 @@ impl Simulator {
             // its fall delay in the name map alone, so one with a zero rise
             // delay (`buf #(0, 5)`) shows no delay of its own here; it took
             // the undelayed gate path and fell at once.
-            let primitive_fall = ca.gate_delay_fall.is_some()
+            let primitive_fall = ca.gate_delay_fall().is_some()
                 && wids.len() == 1
                 && lhs_is_bare_ident
                 && self
@@ -1150,23 +1361,24 @@ impl Simulator {
                 ca.lhs.kind,
                 ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
             );
-            let select_fall = ca.delay_fall.or_else(|| {
-                ca.gate_delay_fall
+            let select_fall = ca.delay_fall().or_else(|| {
+                ca.gate_delay_fall()
                     .filter(|_| select_target && delay_mode() != 1)
                     .map(apply_delay_mode)
             });
             let has_transition_delay = explicit_delay > 0
                 || primitive_fall
-                || ca.delay_fall.is_some_and(|d| d > 0)
-                || ca.delay_off.is_some_and(|d| d > 0)
+                || ca.delay_fall().is_some_and(|d| d > 0)
+                || ca.delay_off().is_some_and(|d| d > 0)
+                || ca.delay_exprs().is_some()
                 || (select_target && select_fall.is_some_and(|d| d > 0));
             // §10.3.3 versus §28.16: use the assignment's origin, not the
             // target's gate marker. Multi-driver lowering can give a gate
             // and an assignment separate, unmarked driver nets.
             let delay_target = if has_transition_delay && wids.len() == 1 && lhs_is_bare_ident {
-                ca.delay_select
+                ca.delay_select()
                     .or_else(|| {
-                        ca.origin.as_ref().and_then(|_| {
+                        ca.origin().and_then(|_| {
                             xezim_core::elaborate::continuous_assign_delay_select(
                                 &ca.lhs,
                                 &self.module,
@@ -1177,13 +1389,13 @@ impl Simulator {
                     .map(|(lo, width, vector)| DelayTarget {
                         lo,
                         width,
-                        vector: ca.origin.is_some() && vector,
+                        vector: ca.origin().is_some() && vector,
                         select_delays: None,
                     })
             } else if has_transition_delay
                 && select_target
-                && (select_fall.is_some_and(|f| f != explicit_delay)
-                    || ca.delay_off.is_some_and(|t| t != explicit_delay))
+                && (ca.delay_exprs().is_some() || select_fall.is_some_and(|f| f != explicit_delay)
+                    || ca.delay_off().is_some_and(|t| t != explicit_delay))
             {
                 // §10.3.3 / §28.16: a constant select keeps a select target
                 // (no other driver overlaps it), so the per-driver maps of
@@ -1194,9 +1406,9 @@ impl Simulator {
                 Some(DelayTarget {
                     lo: 0,
                     width: 0,
-                    vector: ca.origin.is_some()
+                    vector: ca.origin().is_some()
                         && matches!(ca.lhs.kind, ExprKind::RangeSelect { .. }),
-                    select_delays: Some((select_fall, ca.delay_off)),
+                    select_delays: Some((select_fall, ca.delay_off())),
                 })
             } else {
                 None
@@ -1212,13 +1424,13 @@ impl Simulator {
             // the one point where both the target and the new value are
             // known. Whole-net targets only, including widened overlapping
             // selects, like the gate form (§28.16).
-            if has_transition_delay && wids.len() == 1 && lhs_is_bare_ident {
-                if let Some(f) = ca.delay_fall {
+            if ca.delay_exprs().is_none() && has_transition_delay && wids.len() == 1 && lhs_is_bare_ident {
+                if let Some(f) = ca.delay_fall() {
                     if f != explicit_delay {
                         self.gate_fall_delay_by_id.insert(wids[0], f);
                     }
                 }
-                if let Some(t) = ca.delay_off {
+                if let Some(t) = ca.delay_off() {
                     if t != explicit_delay {
                         self.gate_off_delay_by_id.insert(wids[0], t);
                     }
@@ -1231,12 +1443,20 @@ impl Simulator {
                 && Self::const_elem_ref(&ca.rhs, &self.module)
                     .and_then(|(base, idx)| self.elem_cell(&base, &idx))
                     .is_some_and(is_packed_id);
-            let item = if has_transition_delay || packed_array_copy {
+            // §30.7, §32.9: a zero-delay specify path can acquire a runtime
+            // SDF delay. Keep its driver on the path that also cancels a
+            // pending update when the input pulse ends before it matures.
+            let annotatable_path = self.preserve_sdf_wiring
+                && self.module_paths.as_ref().is_some_and(|paths| {
+                    wids.iter().any(|&id| paths.is_path_net(id))
+                });
+            let item = if has_transition_delay || packed_array_copy || annotatable_path {
                 CombItem::ContAssign {
                     lhs: Box::new(ca.lhs.clone()),
                     rhs: Box::new(ca.rhs.clone()),
                     delay: explicit_delay,
                     delay_target: delay_target.map(Box::new),
+                    delay_exprs: ca.take_delay_exprs(),
                 }
             } else if let Some(op) = fused {
                 CombItem::FusedGate { op }
@@ -1275,6 +1495,7 @@ impl Simulator {
                         .unwrap_or(&self.module.packed_struct_fields),
                 );
                 compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
+                compiler.set_signal_two_state(&self.signal_two_state);
                 compiler.set_typedefs(&self.module.typedefs, &self.module.typedef_elem_widths);
                 compiler.set_typedef_types(&self.module.typedef_types);
                 compiler.set_assoc_elem_widths(&self.module.assoc_elem_widths);
@@ -1293,6 +1514,14 @@ impl Simulator {
                 // helpers) onto the slowest path. Every other compiler
                 // instantiation passes it; this one simply never did.
                 compiler.set_functions(&self.module.functions);
+                // §6.12.1: which operands are real decides the conversions
+                // (an integral net driven by a real rounds it).
+                compiler.set_signal_real(&self.signal_real);
+                compiler.set_deferred_callables(
+                    &self.module.deferred_function_bodies,
+                    &self.module.deferred_task_bodies,
+                    &self.module.packages,
+                );
                 compiler.top_module_name = Some(self.module.name.clone());
                 if let Some(c) = cov_counter {
                     compiler.emit_cov_hit(c);
@@ -1335,6 +1564,7 @@ impl Simulator {
                             rhs: Box::new(ca.rhs),
                             delay: 0,
                             delay_target: None,
+                            delay_exprs: None,
                         }
                     }
                 }
@@ -1362,6 +1592,7 @@ impl Simulator {
                         .unwrap_or(&self.module.packed_struct_fields),
                 );
                 compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
+                compiler.set_signal_two_state(&self.signal_two_state);
                 compiler.set_typedefs(&self.module.typedefs, &self.module.typedef_elem_widths);
                 compiler.set_typedef_types(&self.module.typedef_types);
                 compiler.set_assoc_elem_widths(&self.module.assoc_elem_widths);
@@ -1383,6 +1614,12 @@ impl Simulator {
                 // (`assign {a,b} = ({N{hit}} & f(w)) | ...`) could never
                 // inline its calls and stayed on the AST interpreter.
                 compiler.set_functions(&self.module.functions);
+                compiler.set_signal_real(&self.signal_real);
+                compiler.set_deferred_callables(
+                    &self.module.deferred_function_bodies,
+                    &self.module.deferred_task_bodies,
+                    &self.module.packages,
+                );
                 compiler.top_module_name = Some(self.module.name.clone());
                 if let Some(c) = cov_counter {
                     compiler.emit_cov_hit(c);
@@ -1426,6 +1663,7 @@ impl Simulator {
                             rhs: Box::new(ca.rhs),
                             delay: 0,
                             delay_target: None,
+                            delay_exprs: None,
                         }
                     }
                 }
@@ -1435,6 +1673,7 @@ impl Simulator {
                     rhs: Box::new(ca.rhs),
                     delay: 0,
                     delay_target: None,
+                    delay_exprs: None,
                 }
             };
 
@@ -1552,6 +1791,25 @@ impl Simulator {
                 // first value. An array of the packed arena has no per-cell
                 // ids: the read stays unresolved.
                 let mut packed_array_read = false;
+                // #1284, §10.3.2: an element read of an array stored without
+                // element names (`u.mem[5]`, one of the reads a dynamic index
+                // `u.mem[idx]` stands for) changes at run time, but no
+                // dependency edge can name its cell: the entry re-evaluates
+                // at every settle, as an always block reading one does and
+                // as a top-level read already did. The member-strip fallback
+                // below took it for a member of the instance `u` and
+                // depended on `u`, which no write dirties, so the
+                // assignment kept its first value.
+                if !found
+                    && self.read_names_unnamed_cell(
+                        r,
+                        scope_hint.as_deref(),
+                        ca_lhs_scope.unwrap_or_default(),
+                    )
+                {
+                    unresolved_count += 1;
+                    continue;
+                }
                 if !found && r.contains('.') {
                     let scopes = if read_is_rooted {
                         [None, None]
@@ -1829,19 +2087,57 @@ impl Simulator {
             if matches!(&item, CombItem::Noop) {
                 continue;
             }
+            // §20.3: the name hint can follow a hierarchical destination. Time
+            // calls belong to the module that authored the RHS. For synthesized
+            // input connections the expression belongs to the port's parent;
+            // a synthesized resolver runs in its net's own scope.
+            let rhs_time_scope = if matches!(&item, CombItem::ContAssign { .. })
+                || matches!(&item, CombItem::CompiledContAssign { compiled } if compiled.has_fallback)
+            {
+                ca.extras
+                    .take()
+                    .and_then(|e| e.origin)
+                    .map(|(_, scope)| scope)
+                    .or_else(|| {
+                    let name = self.name_opt(*wids.first()?)?;
+                    let (owner, _) = name.rsplit_once('.')?;
+                    let input_port = ca.rhs_parent_scoped
+                        && matches!(
+                            self.vpi_port_directions.get(name),
+                            Some(PortDirection::Input | PortDirection::Inout)
+                        );
+                    let scope = if input_port {
+                        self.instance_by_path(owner)
+                            .map_or(owner, |inst| inst.parent.as_str())
+                    } else {
+                        owner
+                    };
+                    Some(Arc::from(scope))
+                })
+            } else {
+                None
+            };
             let cov = cov_counter.filter(|_| matches!(&item, CombItem::ContAssign { .. }));
+            let mut rids = rids;
+            let mut wids = wids;
+            rids.shrink_to_fit();
+            wids.shrink_to_fit();
             entries.push(CombEntry {
                 item,
                 cold: Box::new(CombEntryCold {
+                    rhs_time_scope,
                     scope_hint,
                     read_signal_ids: rids,
                     write_signal_ids: wids,
                     span: ca_span,
                     cov,
+                    time0_effects: ca_time0_effects,
+                    alias_t0_reads: None,
                 }),
                 has_unresolved_reads,
                 defer_at_time0: false,
             });
+            }
         }
 
         self.initialize_continuously_driven_nets();
@@ -1954,15 +2250,31 @@ impl Simulator {
                 // input (fed by the port's continuous assign) settles later.
                 // Register BOTH: a superset sensitivity is always safe.
                 let mut rids: Vec<usize> = Vec::new();
+                // Nonzero `alias_t0_kind` for collapsed input-port / identity
+                // net reads of non-`always_comb` blocks (fire_time0_input_port_blocks).
+                let collect_alias = !is_always_comb && !self.collapsed_port_children.is_empty();
+                let mut alias_t0_reads: Vec<(usize, u8)> = Vec::new();
+                let mut record_rid = |id: usize, key: &str, rids: &mut Vec<usize>| {
+                    if !rids.contains(&id) {
+                        rids.push(id);
+                    }
+                    if collect_alias {
+                        let k = self.alias_t0_kind(key, id);
+                        if k != 0 {
+                            let pair = (id, k);
+                            if !alias_t0_reads.contains(&pair) {
+                                alias_t0_reads.push(pair);
+                            }
+                        }
+                    }
+                };
                 // A whole read of an array of the packed arena (see below).
                 let mut packed_array_read = false;
                 for r in sens_reads.iter() {
                     if let Some(scope) = &scope_hint {
                         let q = format!("{}.{}", scope, r);
                         if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
-                            if !rids.contains(&id) {
-                                rids.push(id);
-                            }
+                            record_rid(id, q.as_str(), &mut rids);
                         }
                     }
                     // The block's own INSTANCE scope is authoritative even
@@ -1977,9 +2289,7 @@ impl Simulator {
                     if !ab.scope.is_empty() && Some(&ab.scope) != scope_hint.as_ref() {
                         let q = format!("{}.{}", ab.scope, r);
                         if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
-                            if !rids.contains(&id) {
-                                rids.push(id);
-                            }
+                            record_rid(id, q.as_str(), &mut rids);
                         }
                     }
                     let before = rids.len();
@@ -2003,10 +2313,9 @@ impl Simulator {
                             None => {}
                         }
                     }
-                    if let Some(id) = resolve_one(r.as_str()) {
-                        if !rids.contains(&id) {
-                            rids.push(id);
-                        }
+                    if let Some((id, key)) = self.resolve_read_name_and_key(r.as_str(), &top_prefix)
+                    {
+                        record_rid(id, key, &mut rids);
                     }
                     // §23.8 / §23.10.1: a dotted read that resolved nowhere
                     // may be an UPWARD reference (a bound module reading its
@@ -2037,9 +2346,7 @@ impl Simulator {
                         *self.name_resolve_hint.borrow_mut() = saved;
                         if resolved != *r {
                             if let Some(&id) = self.signal_name_to_id.get(resolved.as_ref()) {
-                                if !rids.contains(&id) {
-                                    rids.push(id);
-                                }
+                                record_rid(id, resolved.as_ref(), &mut rids);
                             }
                         }
                     }
@@ -2059,25 +2366,21 @@ impl Simulator {
                             if let Some(scope) = &scope_hint {
                                 let q = format!("{}.{}", scope, base);
                                 if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
-                                    if !rids.contains(&id) {
-                                        rids.push(id);
-                                    }
+                                    record_rid(id, q.as_str(), &mut rids);
                                     found = true;
                                 }
                             }
                             if !ab.scope.is_empty() && Some(&ab.scope) != scope_hint.as_ref() {
                                 let q = format!("{}.{}", ab.scope, base);
                                 if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
-                                    if !rids.contains(&id) {
-                                        rids.push(id);
-                                    }
+                                    record_rid(id, q.as_str(), &mut rids);
                                     found = true;
                                 }
                             }
-                            if let Some(id) = resolve_one(base) {
-                                if !rids.contains(&id) {
-                                    rids.push(id);
-                                }
+                            if let Some((id, key)) =
+                                self.resolve_read_name_and_key(base, &top_prefix)
+                            {
+                                record_rid(id, key, &mut rids);
                                 found = true;
                             }
                             if found {
@@ -2101,9 +2404,7 @@ impl Simulator {
                     ];
                     for name in scoped.iter().flatten() {
                         for &lid in self.unpacked_struct_sens.get(name).into_iter().flatten() {
-                            if !rids.contains(&lid) {
-                                rids.push(lid);
-                            }
+                            record_rid(lid, name.as_str(), &mut rids);
                         }
                     }
                 }
@@ -2146,6 +2447,11 @@ impl Simulator {
                     compiler.set_pkg_enum_consts(&self.pkg_enum_consts);
                     compiler.set_tasks(&self.module.tasks);
                     compiler.set_functions(&self.module.functions);
+                    compiler.set_deferred_callables(
+                        &self.module.deferred_function_bodies,
+                        &self.module.deferred_task_bodies,
+                        &self.module.packages,
+                    );
                     compiler.set_params(&self.module.parameters);
                     compiler.set_param_leaf_idx(self.param_leaf_index());
                     compiler.set_cast_widths(&self.cast_widths);
@@ -2170,6 +2476,7 @@ impl Simulator {
                     compiler.set_array_first_id(&self.array_first_id);
                     compiler.set_string_signals(&self.module.string_signals);
                     compiler.set_signal_real(&self.signal_real);
+                    compiler.set_signal_two_state(&self.signal_two_state);
                     compiler.top_module_name = Some(self.module.name.clone());
                     // Enable AST fallback so partially-unsupported constructs
                     // compile to StmtFallback insns instead of failing the
@@ -2189,14 +2496,31 @@ impl Simulator {
                     }
                 };
                 let _is_pure_observer = wids.is_empty();
+                // §9.2.2.2: see `time0_effects`.
+                let ab_time0_effects = is_always_comb
+                    && self.t0_stmt_has_effects(
+                        &ab.stmt,
+                        scope_hint.as_deref(),
+                        &super::time0_effects::T0Frame::block(&ab.stmt),
+                        &mut t0_effects,
+                    );
+                let mut rids = rids;
+                let mut wids = wids;
+                rids.shrink_to_fit();
+                wids.shrink_to_fit();
+                alias_t0_reads.shrink_to_fit();
                 entries.push(CombEntry {
                     item,
                     cold: Box::new(CombEntryCold {
+                        rhs_time_scope: None,
                         scope_hint,
                         read_signal_ids: rids,
                         write_signal_ids: wids,
                         span: ab.stmt.span,
                         cov: None,
+                        time0_effects: ab_time0_effects,
+                        alias_t0_reads: (!alias_t0_reads.is_empty())
+                            .then(|| Box::new(alias_t0_reads)),
                     }),
                     has_unresolved_reads,
                     // §9.2.2.1: a level-only `always @(sensitivity)` block
@@ -2876,19 +3200,22 @@ impl Simulator {
                     continue;
                 }
                 // Straight-line only: no branch targets to rebase, and no AST
-                // fallbacks (those would need per-member scope hints).
+                // fallbacks (those would need per-member scope hints). Every
+                // branch form counts, the fused compare-and-branch and the
+                // jump tables included: a member's targets are relative to
+                // its own first instruction, so a later member's branch would
+                // land in the first member's body (#1284: four inlined
+                // `if (k > N) k = N;` taps looped there for ever).
                 use super::bytecode::Insn as I;
                 if compiled.instructions.iter().any(|i| {
-                    matches!(
-                        i,
-                        I::Jump(..)
-                            | I::BranchIfFalse(..)
-                            | I::BranchUnlessZero(..)
-                            | I::BranchIfSignalFalse(..)
-                            | I::StmtFallback(..)
-                            | I::EvalExprFallback(..)
-                            | I::LoadDynElem(..)
-                    )
+                    i.is_branch()
+                        || matches!(
+                            i,
+                            I::StmtFallback(..)
+                                | I::EvalExprFallback(..)
+                                | I::LoadDynElem(..)
+                                | I::QueuePop(..)
+                        )
                 }) {
                     continue;
                 }
@@ -2972,15 +3299,29 @@ impl Simulator {
         // pass-through chains.
         if matches!(std::env::var("XEZIM_FUSE_CHAINS").as_deref(), Ok("1")) {
             let n = entries.len();
+            // An entry with unresolved reads re-runs every settle pass; the
+            // merged entry would drop that flag for its absorbed members.
             let mergeable = |e: &CombEntry| {
-                matches!(
-                    e.item,
-                    CombItem::CompiledContAssign { .. } | CombItem::CompiledAlwaysBlock { .. }
-                ) && !match &e.item {
-                    CombItem::CompiledContAssign { compiled }
-                    | CombItem::CompiledAlwaysBlock { compiled, .. } => compiled.has_fallback,
-                    _ => false,
+                !e.has_unresolved_reads
+                    && matches!(
+                        e.item,
+                        CombItem::CompiledContAssign { .. } | CombItem::CompiledAlwaysBlock { .. }
+                    )
+                    && !match &e.item {
+                        CombItem::CompiledContAssign { compiled }
+                        | CombItem::CompiledAlwaysBlock { compiled, .. } => compiled.has_fallback,
+                        _ => false,
+                    }
+            };
+            // Classes never mix, as in region fusion below: a continuous
+            // assign runs at time 0 while a plain `always @(...)` waits for
+            // its first event (§9.2.2.1, §10.3.2), and the merged entry keeps
+            // only the head's kind and `defer_at_time0`.
+            let class = |e: &CombEntry| match &e.item {
+                CombItem::CompiledAlwaysBlock { is_always_comb, .. } => {
+                    (1u8 + u8::from(!*is_always_comb), e.defer_at_time0)
                 }
+                _ => (0u8, e.defer_at_time0),
             };
             // writer/reader maps over COMB entries only.
             let mut writer: HashMap<usize, Option<usize>> = HashMap::default();
@@ -3016,6 +3357,7 @@ impl Simulator {
                         let b = uniq[0];
                         if writer.get(&sw) == Some(&Some(i))
                             && mergeable(&entries[b])
+                            && class(&entries[b]) == class(e)
                             && !entries[b].cold.write_signal_ids.contains(&sw)
                         {
                             match link {
@@ -3132,8 +3474,17 @@ impl Simulator {
                             | CombItem::CompiledAlwaysBlock { compiled, .. } => compiled,
                             _ => unreachable!(),
                         };
+                        // B's branch targets are relative to its own first
+                        // instruction: relocate them past the head's body,
+                        // or a guard or loop in B jumps back into the head
+                        // (wrong values, or a loop that never ends: #1284).
+                        let off = hc.instructions.len() as u32;
                         hc.instructions
-                            .extend(b_compiled.instructions.iter().cloned());
+                            .extend(b_compiled.instructions.iter().map(|i| {
+                                let mut i = i.clone();
+                                i.offset_branch_targets(off);
+                                i
+                            }));
                         hc.num_regs = hc.num_regs.max(b_compiled.num_regs);
                         hc.has_fallback |= b_compiled.has_fallback;
                         for r in b_reads {
@@ -4526,7 +4877,19 @@ impl Simulator {
         //    BRANCH TARGETS are block-relative and DO get offset;
         //  - members whose body contains fallback/NBA/process-local/jump-
         //    table insns stay out (targets or side effects we can't carry).
-        if matches!(std::env::var("XEZIM_REGIONS").as_deref(), Ok("1")) {
+        // Preserve the established shared-read batches. The selective pass
+        // only groups eligible entries still scheduled individually.
+        let region_mode = std::env::var("XEZIM_REGIONS").unwrap_or_default();
+        let shared_inputs = region_mode == "shared"
+            && self.bit_sens_on
+            && self.sdf_delays.is_empty()
+            && self.module.timing_checks.is_empty()
+            && self.code_cov.is_none()
+            && self.vcd_file.is_none()
+            && self.fst_file.is_none()
+            && self.xtrace_file.is_none()
+            && !foreign_libraries_configured();
+        if region_mode == "1" || shared_inputs {
             use super::bytecode::Insn as RIns;
             let max_members: usize = std::env::var("XEZIM_REGION_MAX")
                 .ok()
@@ -4542,6 +4905,7 @@ impl Simulator {
                             | RIns::CovHit(..)
                             | RIns::EvalExprFallback(..)
                             | RIns::LoadDynElem(..)
+                            | RIns::QueuePop(..)
                             | RIns::LoadProcessLocal(..)
                             | RIns::Format(..)
                             | RIns::CaseJump(..)
@@ -4569,7 +4933,53 @@ impl Simulator {
             // deferral stay uniform across the fused entry — a region of
             // plain-always members keeps defer_at_time0 = true.
             let mut class: Vec<Option<u8>> = Vec::with_capacity(n);
+            // The selective mode groups adjacent continuous assigns only when their
+            // complete activation predicates match. A change outside the shared
+            // read mask leaves the entire group asleep. No internal signal writes
+            // are removed, and a consumer between producers breaks the group.
+            let mut shared_masks = Vec::new();
             for e in entries.iter() {
+                if shared_inputs {
+                    let mask = (|| {
+                        let CombItem::CompiledContAssign { compiled } = &e.item else {
+                            return None;
+                        };
+                        let &[source] = e.cold.read_signal_ids.as_slice() else {
+                            return None;
+                        };
+                        let &[dest] = e.cold.write_signal_ids.as_slice() else {
+                            return None;
+                        };
+                        if source == dest
+                            || writer_count.get(&dest) != Some(&1)
+                            || e.has_unresolved_reads
+                            || e.defer_at_time0
+                            || e.cold.time0_effects
+                            || compiled.has_fallback
+                            || !insn_ok(compiled)
+                            || !self.block_signals_fit_u64(compiled)
+                        {
+                            return None;
+                        }
+                        let lowered = super::bytecode::lower_two_state(
+                            compiled,
+                            &self.signal_widths,
+                            &self.signal_signed,
+                            &self.signal_real,
+                            &self.array_first_id,
+                        )?;
+                        let (reads, writes) =
+                            super::bytecode::ts_read_masks(&lowered.insns, &self.signal_widths)?;
+                        let &[(sig, mask)] = reads.as_slice() else {
+                            return None;
+                        };
+                        (sig as usize == source && writes.as_slice() == [dest as u32])
+                            .then_some((sig, mask))
+                    })();
+                    shared_masks.push(mask);
+                    class.push(mask.map(|_| 0u8));
+                    continue;
+                }
                 // A member that is not individually width-safe would poison
                 // its WHOLE fused region out of native compilation (the
                 // fused block inherits every member's signals, and the
@@ -4700,6 +5110,12 @@ impl Simulator {
                 if class[i].is_none() {
                     continue;
                 }
+                if shared_inputs {
+                    if i > 0 && shared_masks[i] == shared_masks[i - 1] {
+                        uf[i] = uf[i - 1];
+                    }
+                    continue;
+                }
                 // Borrow dance: collect the producer links first.
                 let links: Vec<usize> = entries[i]
                     .cold
@@ -4744,7 +5160,9 @@ impl Simulator {
                 // producer→consumer edges (idx as the deterministic
                 // tie-break); a cycle falls back to idx order for its
                 // remainder, which the kept feedback reads still converge.
-                let order: Vec<usize> = {
+                let order: Vec<usize> = if shared_inputs {
+                    members
+                } else {
                     let pos: HashMap<usize, usize> =
                         members.iter().enumerate().map(|(k, &m)| (m, k)).collect();
                     let mut indeg = vec![0usize; members.len()];
@@ -5174,7 +5592,7 @@ impl Simulator {
                 if always_comb && e.cold.read_signal_ids.is_empty() {
                     return None;
                 }
-                if e.cold.read_signal_ids.is_empty() || always_comb {
+                if !e.defer_at_time0 && (e.cold.read_signal_ids.is_empty() || always_comb) {
                     Some(i)
                 } else {
                     None
@@ -5331,6 +5749,7 @@ impl Simulator {
                     .sum::<usize>()
             );
         }
+        self.comb_writer_index = None;
         self.comb_entries = entries;
         self.write_prepared_comb_cache();
         // Drop AST storage for items we've consumed into comb_entries.
@@ -5348,15 +5767,17 @@ impl Simulator {
     /// constant indices, as for a whole-array pattern assign, and each element
     /// assignment keeps the row's own selects.
     fn row_pattern_assign_parts(
+        module: &ElaboratedModule,
         ca: &crate::compiler::elaborate::ContinuousAssignment,
-        decl_dims: &HashMap<String, Vec<(i64, i64)>>,
+        decl_dims: &xezim_core::shared_names::SharedSliceMap<(i64, i64)>,
         params: &HashMap<String, Value>,
     ) -> Option<Vec<crate::compiler::elaborate::ContinuousAssignment>> {
-        if !matches!(ca.rhs.kind, ExprKind::AssignmentPattern(_)) {
+        let f = ca.as_full()?;
+        if !matches!(f.rhs.kind, ExprKind::AssignmentPattern(_)) {
             return None;
         }
         let mut idx_exprs: Vec<&Expression> = Vec::new();
-        let mut cur = &ca.lhs;
+        let mut cur = &f.lhs;
         while let ExprKind::Index { expr, index } = &cur.kind {
             idx_exprs.push(index);
             cur = expr;
@@ -5385,41 +5806,36 @@ impl Simulator {
         }
         // The row's remaining dimensions, under the array's own name: the
         // parts come back as `name[j]...`, and only their indices are kept.
-        let row_dims: HashMap<String, Vec<(i64, i64)>> =
-            std::iter::once((name.clone(), dims[k..].to_vec())).collect();
-        let parts = crate::compiler::elaborate::whole_array_assign_parts_dir_with_params(
-            cur,
-            &ca.rhs,
-            ca.delay,
-            &HashMap::default(),
-            None,
-            Some(&row_dims),
-            Some(params),
-        )?;
+        let mut row_dims = xezim_core::shared_names::SharedSliceMap::default();
+        row_dims.insert(name.clone(), dims[k..].to_vec());
+        let parts = module.whole_array_driver_parts(cur, &f.rhs, f.delay, &row_dims)?;
         Some(
             parts
                 .into_iter()
                 .map(|p| {
+                    let p_full = p.into_full();
                     let mut elem_idx: Vec<Expression> = Vec::new();
-                    let mut e = p.lhs;
+                    let mut e = p_full.lhs;
                     while let ExprKind::Index { expr, index } = e.kind {
                         elem_idx.push(*index);
                         e = *expr;
                     }
-                    let lhs = elem_idx.into_iter().rev().fold(ca.lhs.clone(), |acc, ix| {
+                    let lhs = elem_idx.into_iter().rev().fold(f.lhs.clone(), |acc, ix| {
                         Expression::new(
                             ExprKind::Index {
                                 expr: Box::new(acc),
                                 index: Box::new(ix),
                             },
-                            ca.lhs.span,
+                            f.lhs.span,
                         )
                     });
-                    crate::compiler::elaborate::ContinuousAssignment {
-                        lhs,
-                        rhs: p.rhs,
-                        ..ca.clone()
-                    }
+                    crate::compiler::elaborate::ContinuousAssignment::Full(Box::new(
+                        crate::compiler::elaborate::FullContinuousAssignment {
+                            lhs,
+                            rhs: p_full.rhs,
+                            ..f.clone()
+                        },
+                    ))
                 })
                 .collect(),
         )

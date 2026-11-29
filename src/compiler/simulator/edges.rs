@@ -4,6 +4,107 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// A clock fanout's membership in an eight-byte window of armed flags.
+/// One low bit per byte denotes a member. Windows and members follow the
+/// original block order, including when the last window overlaps its neighbor.
+#[derive(Debug, Clone)]
+pub(super) struct EdgeBatch {
+    start: usize,
+    members: u64,
+}
+
+impl EdgeBatch {
+    pub(super) fn build(blocks: &[u32], block_count: usize) -> Box<[Self]> {
+        // Preserve scalar accounting for duplicate sensitivity terms and keep
+        // short fanouts on the cheaper per-member path.
+        if blocks.len() < 32 || !blocks.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Box::default();
+        }
+        let mut batches: Vec<Self> = Vec::new();
+        for &block in blocks {
+            let block = block as usize;
+            let start = (block & !7).min(block_count - 8);
+            if batches.last().is_none_or(|batch| batch.start != start) {
+                batches.push(Self { start, members: 0 });
+            }
+            batches.last_mut().unwrap().members |= 1 << ((block - start) * 8);
+        }
+        // A sparse list wastes the word loads and mask iteration.
+        if batches.len() <= blocks.len() / 4 {
+            batches.into_boxed_slice()
+        } else {
+            Box::default()
+        }
+    }
+
+    #[inline]
+    fn enqueue(
+        batches: &[Self],
+        fanout_len: usize,
+        armed: &[u8],
+        triggered_bitmap: &mut [bool],
+        triggered: &mut Vec<usize>,
+    ) -> u64 {
+        let mut eligible = 0;
+        for batch in batches {
+            let flags = u64::from_le_bytes(armed[batch.start..][..8].try_into().unwrap());
+            // Either EDGE_ARMED or EDGE_HOLD keeps a lane eligible. Fold the
+            // two bits into its low bit, then visit only eligible members.
+            let mut active = (flags | (flags >> 1)) & batch.members;
+            while active != 0 {
+                let block = batch.start + active.trailing_zeros() as usize / 8;
+                active &= active - 1;
+                eligible += 1;
+                if !triggered_bitmap[block] {
+                    triggered_bitmap[block] = true;
+                    triggered.push(block);
+                }
+            }
+        }
+        // Count eligibility before trigger dedup, as the scalar scan does.
+        (fanout_len - eligible) as u64
+    }
+}
+
+#[cfg(test)]
+mod edge_batch_tests {
+    use super::*;
+
+    #[test]
+    fn dense_fanout_preserves_scalar_order_and_skip_count() {
+        let blocks: Vec<u32> = (0..16).chain(19..43).collect();
+        let batches = EdgeBatch::build(&blocks, 43);
+        assert!(!batches.is_empty());
+        let mut flags = [0; 43];
+        for (block, flag) in [
+            (0, EDGE_ARMED),
+            (5, EDGE_HOLD),
+            (8, EDGE_ARMED),
+            (17, EDGE_ARMED), // Outside the fanout.
+            (19, EDGE_ARMED | EDGE_HOLD),
+            (40, EDGE_HOLD),
+            (42, EDGE_ARMED),
+        ] {
+            flags[block] = flag;
+        }
+        let mut triggered = vec![8];
+        let mut bitmap = [false; 43];
+        bitmap[8] = true;
+        let skipped = EdgeBatch::enqueue(&batches, blocks.len(), &flags, &mut bitmap, &mut triggered);
+        assert_eq!(triggered, [8, 0, 5, 19, 40, 42]);
+        assert_eq!(skipped, 34);
+    }
+
+    #[test]
+    fn sparse_and_duplicate_fanouts_use_scalar_path() {
+        let sparse: Vec<u32> = (0..32).map(|block| block * 8).collect();
+        assert!(EdgeBatch::build(&sparse, 256).is_empty());
+        let mut duplicate: Vec<u32> = (0..32).collect();
+        duplicate.insert(8, 7);
+        assert!(EdgeBatch::build(&duplicate, 32).is_empty());
+    }
+}
+
 impl Simulator {
     /// Group edge-sensitive signals that are exact copies of the same driver.
     ///
@@ -235,7 +336,7 @@ impl Simulator {
             .module
             .instances
             .iter()
-            .filter(|i| self.module.interfaces.contains(&i.def_name))
+            .filter(|i| self.module.interfaces.contains(i.def_name.as_str()))
             .map(|i| i.path.as_str())
             .collect();
         let port_step = |formal: &str| -> u8 {
@@ -409,17 +510,25 @@ impl Simulator {
         let mut rank = 0u8;
         let mut moved = false;
         let mut deferred_ix = usize::MAX;
+        let mut last_check = None;
         let saved_hint = waiter
             .value_ctx
             .as_ref()
             .map(|c| self.name_resolve_hint.replace(c.scope.clone()));
         for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
             let (pv, px) = waiter.captured_prev[i];
-            let pw = waiter.captured_prev_wide[i].as_ref();
+            let pw = waiter.captured_prev_wide.get(i).and_then(|o| o.as_ref());
             if !self.term_fires(sid, pv, px, pw) {
                 continue;
             }
             moved = true;
+            // §9.4.2: several changed leaves can name the same expression.
+            if let Some(e) = &sid.value_of {
+                if last_check == Some((e.span, sid.edge)) {
+                    continue;
+                }
+                last_check = Some((e.span, sid.edge));
+            }
             // LRM §9.4.2.3: `@(posedge clk iff g)` only fires when the
             // guard `g` holds at edge time. A false guard re-arms the
             // waiter (it stays in event_waiters for the next edge)
@@ -455,10 +564,8 @@ impl Simulator {
             // (`@(posedge v[3])`) is judged on that value's LSB.
             let value_ok = match (&sid.value_of, waiter.guard_prev.get(i)) {
                 (Some(e), Some(Some(prev))) => {
-                    let e = e.clone();
-                    let prev = prev.clone();
-                    let cur = self.eval_expr(&e);
-                    value_event_fires(sid.edge, &prev, &cur)
+                    let cur = self.eval_expr(e);
+                    value_event_fires(sid.edge, prev, &cur)
                 }
                 _ => true,
             };
@@ -530,6 +637,11 @@ impl Simulator {
             for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
                 waiter.captured_prev[i] = self.term_raw_bits(sid.signal_id);
                 if let Some(v) = self.term_wide_value(sid.signal_id) {
+                    if waiter.captured_prev_wide.len() < waiter.resolved_sensitivities.len() {
+                        waiter
+                            .captured_prev_wide
+                            .resize(waiter.resolved_sensitivities.len(), None);
+                    }
                     waiter.captured_prev_wide[i] = Some(v);
                 }
             }
@@ -561,15 +673,28 @@ impl Simulator {
             let fixed = terms.iter().take_while(|t| !t.cell).count();
             self.resolve_cell_terms(&mut terms);
             w.captured_prev.truncate(fixed);
-            w.captured_prev_wide.truncate(fixed);
             w.arm_bits.truncate(fixed);
-            w.guard_prev.truncate(fixed);
+            if !w.captured_prev_wide.is_empty() {
+                w.captured_prev_wide.truncate(fixed);
+            }
+            if !w.guard_prev.is_empty() {
+                w.guard_prev.truncate(fixed);
+            }
             for t in &terms[fixed..] {
                 let bits = self.term_raw_bits(t.signal_id);
                 w.captured_prev.push(bits);
                 w.arm_bits.push(bits);
-                w.captured_prev_wide.push(self.term_wide_value(t.signal_id));
-                w.guard_prev.push(None);
+                let wide = self.term_wide_value(t.signal_id);
+                if wide.is_some() || !w.captured_prev_wide.is_empty() {
+                    if w.captured_prev_wide.is_empty() {
+                        w.captured_prev_wide
+                            .resize(w.captured_prev.len() - 1, None);
+                    }
+                    w.captured_prev_wide.push(wide);
+                }
+                if !w.guard_prev.is_empty() {
+                    w.guard_prev.push(None);
+                }
             }
             w.resolved_sensitivities = terms;
         }
@@ -578,15 +703,10 @@ impl Simulator {
             let Some(e) = w.resolved_sensitivities[i].value_of.as_ref() else {
                 continue;
             };
-            let v = match &last {
-                Some((sp, v)) if *sp == e.span => v.clone(),
-                _ => {
-                    let v = self.eval_expr(e);
-                    last = Some((e.span, v.clone()));
-                    v
-                }
-            };
-            w.guard_prev[i] = Some(v);
+            if w.guard_prev.len() < w.resolved_sensitivities.len() {
+                w.guard_prev.resize(w.resolved_sensitivities.len(), None);
+            }
+            w.guard_prev[i] = Some(self.event_value_snapshot(e, &mut last));
         }
     }
 
@@ -710,7 +830,7 @@ impl Simulator {
             if !self.clocking_meta.contains_key("__xz_default_clocking") {
                 let (ec, cid) = Self::sampled_site_lookup(
                     &self.sampled_site_clock,
-                    expr.span.start,
+                    expr.span.start as usize,
                     self.activation_scope.borrow().as_deref().unwrap_or(""),
                     !self.sampled_registering,
                 )?;
@@ -729,7 +849,7 @@ impl Simulator {
         }
         let clk_id = clk_id?;
         let operand = args.first()?.clone();
-        let site = expr.span.start;
+        let site = expr.span.start as usize;
         let widx = self.sampled_watch_for(
             site,
             &operand,
@@ -752,6 +872,17 @@ impl Simulator {
                     self.add_sampled_watch_ids(widx, &ids);
                 }
             }
+        }
+        // The watch's operand: a whole array's is the concatenation of its
+        // cells, read the same way off the clock's tick.
+        if matches!(operand.kind, ExprKind::Ident(_))
+            && matches!(
+                self.sampled_watches[widx].expr.kind,
+                ExprKind::Concatenation(_)
+            )
+        {
+            let cells = self.sampled_watches[widx].expr.clone();
+            return Some(self.sampled_cur_and_past(widx, &cells, n));
         }
         Some(self.sampled_cur_and_past(widx, &operand, n))
     }
@@ -828,6 +959,9 @@ impl Simulator {
         for body in self.module.property_decls.values() {
             Self::sva_expr_names(body, &mut names);
         }
+        // An always block with a delay or a nested wait in its body runs as a
+        // process, which none of the lists above holds.
+        names.extend(std::mem::take(&mut self.always_sva_names));
         if names.is_empty() {
             return;
         }
@@ -903,6 +1037,7 @@ impl Simulator {
                     Self::sva_stmt_names(s, all, out);
                 }
             }
+            SK::ForeachTail(ft) => Self::sva_stmt_names(&ft.body, all, out),
             SK::For { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
@@ -910,10 +1045,166 @@ impl Simulator {
             | SK::Forever { body }
             | SK::ForeverTail { body }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::RsAction { body } => Self::sva_stmt_names(body, all, out),
             _ => {}
         }
+    }
+
+    /// §16.14.6: the leaf names of the explicit clocks of the concurrent
+    /// assertions in `st` (`clk` of `assert property (@(posedge clk) p)`),
+    /// and `""` for one without an explicit clock (a named property's, the
+    /// inferred or the default clock).
+    pub(super) fn sva_stmt_clocks(st: &Statement, out: &mut HashSet<String>) {
+        use crate::ast::stmt::StatementKind as SK;
+        match &st.kind {
+            SK::Assertion(a) if a.is_property || a.is_sequence => {
+                if !Self::sva_expr_clocks(&a.expr, out) {
+                    out.insert(String::new());
+                }
+            }
+            SK::SeqBlock { stmts, .. } | SK::ParBlock { stmts, .. } => {
+                stmts.iter().for_each(|s| Self::sva_stmt_clocks(s, out))
+            }
+            SK::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                Self::sva_stmt_clocks(then_stmt, out);
+                if let Some(e) = else_stmt {
+                    Self::sva_stmt_clocks(e, out);
+                }
+            }
+            SK::Case { items, .. } => items
+                .iter()
+                .for_each(|it| Self::sva_stmt_clocks(&it.stmt, out)),
+            SK::RandCase { items } => items
+                .iter()
+                .for_each(|(_, s)| Self::sva_stmt_clocks(s, out)),
+            SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
+                Self::sva_stmt_clocks(stmt, out)
+            }
+            SK::WaitOrder { pass, fail, .. } => {
+                for s in [pass, fail].into_iter().flatten() {
+                    Self::sva_stmt_clocks(s, out);
+                }
+            }
+            SK::ForeachTail(ft) => Self::sva_stmt_clocks(&ft.body, out),
+            SK::For { body, .. }
+            | SK::While { body, .. }
+            | SK::DoWhile { body, .. }
+            | SK::Repeat { body, .. }
+            | SK::Forever { body }
+            | SK::ForeverTail { body }
+            | SK::Foreach { body, .. }
+            | SK::RsAction { body } => Self::sva_stmt_clocks(body, out),
+            _ => {}
+        }
+    }
+
+    /// The leaf names of the clock events `e` spells as plain names; true
+    /// when it has a clocked body.
+    pub(super) fn sva_expr_clocks(e: &Expression, out: &mut HashSet<String>) -> bool {
+        let mut clocked = false;
+        Self::walk_operands(e, &mut |x| {
+            if let ExprKind::SvaClocked { events, body } = &x.kind {
+                clocked = true;
+                Self::sva_expr_clocks(body, out);
+                for event in events {
+                    if let ExprKind::Ident(h) = &event.expr.kind
+                        && let Some(seg) = h.path.last()
+                    {
+                        out.insert(seg.name.name.clone());
+                    }
+                }
+            }
+        });
+        clocked
+    }
+
+    /// §16.14.6: the signals whose time-step start value tells whether a
+    /// procedural concurrent assertion registered later in the time step is
+    /// at a tick of its clock: every signal named like the clock of such an
+    /// assertion (or of a named property, or the default clocking's, when
+    /// one has no explicit clock). An extra match costs only its sample.
+    pub(super) fn collect_sva_clock_watch(&mut self) {
+        let mut leaves = std::mem::take(&mut self.always_sva_clocks);
+        for b in &self.module.initial_blocks {
+            Self::sva_stmt_clocks(&b.stmt, &mut leaves);
+        }
+        for p in &self.module.pending_initial {
+            Self::sva_stmt_clocks(&p.source, &mut leaves);
+        }
+        if leaves.is_empty() {
+            return;
+        }
+        if leaves.remove("") {
+            for body in self.module.property_decls.values() {
+                Self::sva_expr_clocks(body, &mut leaves);
+            }
+            if let Some((clk, _)) = self.clocking_meta.get("__xz_default_clocking") {
+                let leaf = clk.rsplit(['.', ':']).next().unwrap_or_default();
+                leaves.insert(leaf.to_string());
+            }
+        }
+        let mut watch: Vec<(usize, LogicBit)> = self
+            .signal_name_to_id
+            .iter()
+            .filter(|(name, id)| {
+                !name.contains('[')
+                    && **id < self.signal_table.len()
+                    && leaves.contains(name.rsplit(['.', ':']).next().unwrap_or_default())
+            })
+            .map(|(_, &id)| (id, LogicBit::X))
+            .collect();
+        watch.sort_unstable_by_key(|w| w.0);
+        watch.dedup_by_key(|w| w.0);
+        self.sva_clock_watch = watch;
+    }
+
+    /// Sample the watched clocks at the start of the time step, once.
+    #[inline(never)]
+    pub(super) fn refresh_sva_clock_slot(&mut self) {
+        if self.sva_clock_slot_time == Some(self.time) {
+            return;
+        }
+        self.sva_clock_slot_time = Some(self.time);
+        let mut watch = std::mem::take(&mut self.sva_clock_watch);
+        for (id, bit) in &mut watch {
+            *bit = self
+                .signal_table
+                .get(*id)
+                .map_or(LogicBit::X, |v| v.get_bit(0));
+        }
+        self.sva_clock_watch = watch;
+    }
+
+    /// The bit 0 at the start of the current time step of the clock that
+    /// the resolved event expression `e` reads, if that signal is watched
+    /// and was sampled in this time step.
+    pub(super) fn sva_clock_slot_start(&self, e: &Expression) -> Option<LogicBit> {
+        if self.sva_clock_slot_time != Some(self.time) {
+            return None;
+        }
+        let id = match &e.kind {
+            ExprKind::SystemCall { name, args } if name == SVA_SIG_MARKER && args.len() == 1 => {
+                match &args[0].kind {
+                    ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+                        value.parse::<usize>().ok()?
+                    }
+                    _ => return None,
+                }
+            }
+            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => *self
+                .signal_name_to_id
+                .get(self.resolve_hier_name(h).as_ref())?,
+            _ => return None,
+        };
+        let k = self
+            .sva_clock_watch
+            .binary_search_by_key(&id, |w| w.0)
+            .ok()?;
+        Some(self.sva_clock_watch[k].1)
     }
 
     /// Every name segment `e` spells, clocked bodies included.
@@ -971,7 +1262,7 @@ impl Simulator {
             b.stmt = Statement::new(
                 StatementKind::SeqBlock {
                     name: None,
-                    stmts: vec![st, marker],
+                    stmts: vec![st, marker].into(),
                 },
                 span,
             );
@@ -1196,7 +1487,7 @@ impl Simulator {
                     "$rose" | "$fell" | "$stable" | "$changed" | "$past"
                 ) =>
             {
-                out.push(e.span.start);
+                out.push(e.span.start as usize);
                 for a in args {
                     Self::collect_sampled_sites_expr(a, out);
                 }
@@ -1384,10 +1675,10 @@ impl Simulator {
     }
 
     pub(super) fn preponed_value_of(&self, id: usize) -> Value {
-        if let Some(w) = self.prev_wide.get(&id) {
-            return w.clone();
+        let width = self.signal_widths.get(id).copied().unwrap_or(1);
+        if width > 64 {
+            return Self::wide_edge_baseline(&self.prev_wide, id, width).into_owned();
         }
-        let width = self.signal_widths.get(id).copied().unwrap_or(1).min(64);
         let mut v = Value::from_inline(self.prev_val[id], self.prev_xz[id], width);
         v.is_signed = self.signal_signed.get(id).copied().unwrap_or(false);
         v
@@ -1406,6 +1697,123 @@ impl Simulator {
                 self.seed_prev_from_current(sid);
             }
         }
+    }
+    /// §16.9.3: the operand of `$past`, `$stable` or `$changed` may be a
+    /// whole fixed-size unpacked array (`$stable(mem)`), whose name is no
+    /// signal. Its sampled value is the concatenation of its cells, in
+    /// declared order (each dimension from its left bound, §7.4.6), with
+    /// their signal ids. `None` for any other operand, and for an array of
+    /// the packed arena.
+    pub(super) fn whole_array_cells(&self, e: &Expression) -> Option<(Expression, Vec<usize>)> {
+        let (_, indices, ids) = self.whole_array_cell_list(e)?;
+        let cells = indices
+            .iter()
+            .map(|ix| {
+                ix.iter().fold(e.clone(), |base, &i| {
+                    Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(base),
+                            index: Box::new(Self::signed_index_literal(i, e.span)),
+                        },
+                        e.span,
+                    )
+                })
+            })
+            .collect();
+        Some((Expression::new(ExprKind::Concatenation(cells), e.span), ids))
+    }
+
+    /// The cells of the whole fixed-size unpacked array `e` names, in
+    /// declared order: the array's storage name, each cell's indices and
+    /// each cell's signal id. `None` for any other operand, and when a cell
+    /// has no ordinary signal (the packed arena of a large memory).
+    pub(super) fn whole_array_cell_list(
+        &self,
+        e: &Expression,
+    ) -> Option<(String, Vec<Vec<i64>>, Vec<usize>)> {
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        if h.path.iter().any(|s| !s.selects.is_empty()) {
+            return None;
+        }
+        let name = self.resolve_hier_name(h);
+        let name = name.as_ref();
+        if self.module.dynamic_arrays.contains(name)
+            || self.module.associative_arrays.contains_key(name)
+        {
+            return None;
+        }
+        let dims: Vec<(i64, i64)> = if let Some(&(_, lo, hi)) = self.array_first_id.get(name) {
+            if hi < lo {
+                return None;
+            }
+            if self.module.descending_arrays.contains(name) {
+                vec![(hi, lo)]
+            } else {
+                vec![(lo, hi)]
+            }
+        } else if self.module.arrays_2d.contains_key(name)
+            || self.module.arrays_nd.contains_key(name)
+        {
+            self.module.unpacked_decl_dims.get(name)?.to_vec()
+        } else {
+            return None;
+        };
+        let name = name.to_string();
+        let mut indices: Vec<Vec<i64>> = vec![Vec::new()];
+        for &(l, r) in &dims {
+            let order: Vec<i64> = if l <= r {
+                (l..=r).collect()
+            } else {
+                (r..=l).rev().collect()
+            };
+            indices = indices
+                .iter()
+                .flat_map(|ix| {
+                    order.iter().map(move |&i| {
+                        let mut ix = ix.clone();
+                        ix.push(i);
+                        ix
+                    })
+                })
+                .collect();
+        }
+        let ids = indices
+            .iter()
+            .map(|ix| {
+                let cell = ix
+                    .iter()
+                    .fold(name.clone(), |base, &i| Self::name_with_index(&base, i));
+                self.resolve_signal_id(&cell)
+                    .filter(|&id| !is_packed_id(id) && id < self.signal_table.len())
+            })
+            .collect::<Option<Vec<usize>>>()?;
+        Some((name, indices, ids))
+    }
+
+    /// The literal of index `i`, negative ones as a negation.
+    fn signed_index_literal(i: i64, span: crate::ast::Span) -> Expression {
+        let lit = Expression::new(
+            ExprKind::Number(NumberLiteral::Integer {
+                size: None,
+                signed: true,
+                base: NumberBase::Decimal,
+                value: i.unsigned_abs().to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            }),
+            span,
+        );
+        if i >= 0 {
+            return lit;
+        }
+        Expression::new(
+            ExprKind::Unary {
+                op: UnaryOp::Minus,
+                operand: Box::new(lit),
+            },
+            span,
+        )
     }
 
     /// Get-or-create the sampled watch for a call site. Registers the clock
@@ -1431,6 +1839,8 @@ impl Simulator {
             }
             return Some(i);
         }
+        let cells = self.whole_array_cells(operand);
+        let operand = cells.as_ref().map_or(operand, |(e, _)| e);
         let edge = match edge_code {
             1 => EdgeKind::Posedge,
             2 => EdgeKind::Negedge,
@@ -1483,6 +1893,7 @@ impl Simulator {
                 None => {
                     let mut ids = Vec::new();
                     self.collect_sva_signal_ids(operand, &mut ids);
+                    ids.extend(cells.iter().flat_map(|(_, c)| c.iter().copied()));
                     if !self.time0_settled {
                         for &id in &ids {
                             if !self.sampled_defaults.contains_key(&id)
@@ -1531,6 +1942,7 @@ impl Simulator {
         });
         let mut sample_ids = Vec::new();
         self.collect_sva_signal_ids(operand, &mut sample_ids);
+        sample_ids.extend(cells.iter().flat_map(|(_, c)| c.iter().copied()));
         self.add_sampled_watch_ids(i, &sample_ids);
         let scope = self.sampled_scope();
         self.sampled_watch_site
@@ -1870,6 +2282,7 @@ impl Simulator {
         let stats_on = self.edge_block_stats_enabled;
         let scan_stats = self.edge_scan_stats;
         let clktree_probe = self.clktree_probe;
+        let batch_prefilter = armed_prefilter && !stats_on && !iff_active;
         // Accumulated in registers and folded back after the loop — a `self`
         // counter incremented in the body is another store LLVM has to order
         // against the table loads.
@@ -1966,11 +2379,8 @@ impl Simulator {
                         )
                     };
                     let fires_any = if widths_t[sid] > 64 {
-                        prev_wide_t
-                            .get(&sid)
-                            .map_or(cur_v != prev_v || cur_x != prev_x, |p| {
-                                signal_table[sid] != *p
-                            })
+                        let width = widths_t[sid];
+                        signal_table[sid] != *Self::wide_edge_baseline(prev_wide_t, sid, width)
                     } else {
                         cur_v != prev_v || cur_x != prev_x
                     };
@@ -2099,11 +2509,11 @@ impl Simulator {
                                 ((cur_v ^ prev_v) | (cur_x ^ prev_x)) & m != 0
                             }
                             Some(event_bits::EventMask::Wide(bits)) => {
-                                event_bits::wide_select_changed(
-                                    bits,
-                                    &signal_table[sid],
-                                    prev_wide_t.get(&sid),
-                                )
+                                let w = widths_t[sid];
+                                let previous =
+                                    (w > 64).then(|| Self::wide_edge_baseline(prev_wide_t, sid, w));
+                                let previous = previous.as_deref();
+                                event_bits::wide_select_changed(bits, &signal_table[sid], previous)
                             }
                         };
                     if bitsel_ok
@@ -2146,24 +2556,44 @@ impl Simulator {
                 }};
             }
             if fires_pos {
-                for &block_idx in &fanout.posedge {
-                    dispatch_block!(block_idx, EdgeKind::Posedge);
+                if batch_prefilter && !fanout.posedge_batches.is_empty() {
+                    prefiltered += EdgeBatch::enqueue(
+                        &fanout.posedge_batches,
+                        fanout.posedge.len(),
+                        blk_armed,
+                        triggered_bitmap,
+                        &mut triggered,
+                    );
+                } else {
+                    for &block_idx in &fanout.posedge {
+                        dispatch_block!(block_idx as usize, EdgeKind::Posedge);
+                    }
                 }
             }
             if fires_neg {
-                for &block_idx in &fanout.negedge {
-                    dispatch_block!(block_idx, EdgeKind::Negedge);
+                if batch_prefilter && !fanout.negedge_batches.is_empty() {
+                    prefiltered += EdgeBatch::enqueue(
+                        &fanout.negedge_batches,
+                        fanout.negedge.len(),
+                        blk_armed,
+                        triggered_bitmap,
+                        &mut triggered,
+                    );
+                } else {
+                    for &block_idx in &fanout.negedge {
+                        dispatch_block!(block_idx as usize, EdgeKind::Negedge);
+                    }
                 }
             }
             if fires_any {
                 for &block_idx in &fanout.anyedge {
-                    dispatch_block!(block_idx, EdgeKind::AnyEdge);
+                    dispatch_block!(block_idx as usize, EdgeKind::AnyEdge);
                 }
             }
             // §9.4.2 `@(edge x)`: an LSB posedge OR negedge (not any change).
             if fires_pos || fires_neg {
                 for &block_idx in &fanout.lsbedge {
-                    dispatch_block!(block_idx, EdgeKind::LsbEdge);
+                    dispatch_block!(block_idx as usize, EdgeKind::LsbEdge);
                 }
             }
             if woke_any && stats_on && sid < self.sensitivity_trigger_count.len() {
@@ -2628,18 +3058,37 @@ impl Simulator {
             }
 
             // Separate into parallel-eligible and sequential blocks
+            const PAR_CAL_TICKS: u32 = 64;
+            let use_partition =
+                self.edge_block_partition_count > 0 && !self.edge_block_partition.is_empty();
+            // The serial executor preserves block order and avoids chunk allocation.
+            let parallel_disabled = parallel_disabled_by_env()
+                || (parallel_serialize_enabled()
+                    && !use_partition
+                    && !env_is_one_cached!("XEZIM_FORCE_PARALLEL"));
             let mut parallel_blocks = std::mem::take(&mut self.edge_parallel_work);
             let mut sequential_blocks = std::mem::take(&mut self.edge_sequential_work);
             parallel_blocks.clear();
             sequential_blocks.clear();
             let mut parallel_insn_count = 0usize;
-            for &bi in &triggered {
-                if bi < self.edge_block_parallel.len() && self.edge_block_parallel[bi] {
-                    parallel_insn_count +=
-                        self.edge_block_insn_len.get(bi).copied().unwrap_or(0) as usize;
-                    parallel_blocks.push(bi);
-                } else {
-                    sequential_blocks.push(bi);
+            if parallel_disabled {
+                let par_len = self.edge_block_parallel.len();
+                for &bi in &triggered {
+                    if bi < par_len && self.edge_block_parallel[bi] {
+                        parallel_blocks.push(bi);
+                    } else {
+                        sequential_blocks.push(bi);
+                    }
+                }
+            } else {
+                for &bi in &triggered {
+                    if bi < self.edge_block_parallel.len() && self.edge_block_parallel[bi] {
+                        parallel_insn_count +=
+                            self.edge_block_insn_len.get(bi).copied().unwrap_or(0) as usize;
+                        parallel_blocks.push(bi);
+                    } else {
+                        sequential_blocks.push(bi);
+                    }
                 }
             }
 
@@ -2658,8 +3107,6 @@ impl Simulator {
             // XEZIM_NO_PARALLEL=1 forces the regular sequential executor;
             // XEZIM_FORCE_PARALLEL=1 forces eligible isolated dispatch without
             // waiting for calibration. Its chunks run serially by default.
-            const PAR_CAL_TICKS: u32 = 64;
-            let parallel_disabled = parallel_disabled_by_env();
             let qualifies = parallel_blocks.len() >= 2 && parallel_insn_count >= 10_000;
             let use_parallel = if parallel_disabled {
                 false
@@ -3103,9 +3550,7 @@ impl Simulator {
             self.prev_xz[sid] = x;
         }
         for (sid, val) in fired_wide.drain(..) {
-            if let Some(p) = self.prev_wide.get_mut(&sid) {
-                *p = val;
-            }
+            self.prev_wide.insert(sid, val);
         }
         self.edge_fired_snap = fired_snap;
         self.edge_fired_wide = fired_wide;

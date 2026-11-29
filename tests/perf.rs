@@ -23,6 +23,8 @@ mod front_end_levers;
 mod loop_block_counters;
 #[path = "perf/packed_record_edge_loop.rs"]
 mod packed_record_edge_loop;
+#[path = "perf/packed_member_path_store.rs"]
+mod packed_member_path_store;
 #[path = "perf/wide_block_counters.rs"]
 mod wide_block_counters;
 #[path = "perf/x_plane_executor.rs"]
@@ -44,6 +46,12 @@ mod direct_scoped_calls;
 mod direct_ref_formal_calls;
 #[path = "perf/condition_waiter_gate.rs"]
 mod condition_waiter_gate;
+#[path = "perf/delay_loop_compiled.rs"]
+mod delay_loop_compiled;
+#[path = "perf/impure_call_delegated.rs"]
+mod impure_call_delegated;
+#[path = "perf/review_impure_call_single_assign.rs"]
+mod review_impure_call_single_assign;
 
 #[path = "perf/eqc_branch.rs"]
 mod eqc_branch;
@@ -73,3 +81,18 @@ mod select_store_counters;
 mod timing_check_conditions;
 #[path = "perf/struct_formal_member_calls.rs"]
 mod struct_formal_member_calls;
+#[path = "perf/static_local_select_cover.rs"]
+mod static_local_select_cover;
+#[path = "perf/local_select_width_chain.rs"]
+mod local_select_width_chain;
+
+#[path = "perf/fallback_hotspots.rs"]
+mod fallback_hotspots;
+#[path = "perf/process_memory_paths.rs"]
+mod process_memory_paths;
+#[path = "perf/packed_member_path_read.rs"]
+mod packed_member_path_read;
+#[path = "perf/decl_param_scope_scaling.rs"]
+mod decl_param_scope_scaling;
+#[path = "perf/scoped_package_calls.rs"]
+mod scoped_package_calls;

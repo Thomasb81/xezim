@@ -104,7 +104,7 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn new(defs: &[&SourceDefinition], elab: &'a ElaboratedModule) -> Self {
         let mut items: HashSet<&'a str> = HashSet::new();
-        let keys: [&mut dyn Iterator<Item = &'a String>; 36] = [
+        let keys: [&mut dyn Iterator<Item = &'a String>; 35] = [
             &mut elab.signals.keys(),
             &mut elab.parameters.keys(),
             &mut elab.arrays.keys(),
@@ -140,11 +140,11 @@ impl<'a> Names<'a> {
             &mut elab.array_elem_class.keys(),
             &mut elab.pkg_var_decls.keys(),
             &mut elab.port_aliases.keys(),
-            &mut elab.port_aliases.values(),
         ];
         for it in keys {
             items.extend(it.map(|k| k.as_str()));
         }
+        items.extend(elab.port_aliases.values().map(|v| v.as_str()));
         let insts: HashMap<&'a str, &'a str> = elab
             .instances
             .iter()
@@ -222,7 +222,7 @@ impl<'a> Names<'a> {
         self.elab
             .signals
             .get(n)
-            .is_some_and(|s| s.type_name.as_deref() == Some("$genblock"))
+            .is_some_and(|s| s.type_name.as_deref().map(String::as_str) == Some("$genblock"))
     }
 
     /// `n` names a scope: an instance, a generate or named block, or
@@ -541,7 +541,7 @@ fn segments(e: &Expression) -> Option<Vec<Seg>> {
 }
 
 /// Where a dotted name's first component starts.
-fn start(e: &Expression) -> usize {
+fn start(e: &Expression) -> u32 {
     match &e.kind {
         ExprKind::Ident(h) => h.path.first().map_or(e.span.start, |s| s.name.span.start),
         ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => start(expr),
@@ -817,10 +817,10 @@ impl Walker {
                 self.expr(count);
                 self.stmt(body);
             }
+            StatementKind::ForeachTail(ft) => self.stmt(&ft.body),
             StatementKind::Forever { body }
             | StatementKind::ForeverTail { body }
-            | StatementKind::RsAction { body }
-            | StatementKind::ForeachTail { body, .. } => self.stmt(body),
+            | StatementKind::RsAction { body } => self.stmt(body),
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 self.block(HashSet::new(), |w| stmts.iter().for_each(|x| w.stmt(x)));
             }
@@ -965,24 +965,27 @@ pub fn check(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> Vec<String>
     for ca in &elab.continuous_assigns {
         // Only assignments the source spells out; port connections and
         // gates are elaboration's own.
-        if let Some((_, scope)) = &ca.origin {
+        if let Some(f) = ca.as_full()
+            && let Some((_, scope)) = f.origin()
+        {
             let mut refs = Vec::new();
-            expr_refs(&ca.lhs, &mut refs);
-            expr_refs(&ca.rhs, &mut refs);
-            add(Rc::new(refs), scope.clone(), None, None);
+            expr_refs(&f.lhs, &mut refs);
+            expr_refs(&f.rhs, &mut refs);
+            add(Rc::new(refs), scope.to_string(), None, None);
         }
     }
+    let mut subr_memo: HashMap<usize, Rc<Vec<Ref>>> = HashMap::new();
     let subroutines = elab
         .tasks
         .iter()
-        .map(|(k, t)| (k, &t.ports, &t.items))
+        .map(|(k, t)| (k, &t.ports, &t.items, elab.deferred_task_bodies.get(k)))
         .chain(
             elab.functions
                 .as_map()
                 .iter()
-                .map(|(k, f)| (k, &f.ports, &f.items)),
+                .map(|(k, f)| (k, &f.ports, &f.items, elab.deferred_function_bodies.get(k))),
         );
-    for (key, ports, items) in subroutines {
+    for (key, ports, items, dctx) in subroutines {
         // A package subroutine cannot name the design hierarchy (§26.2).
         if key.contains("::")
             || elab.pkg_subr_owner.contains_key(key)
@@ -990,14 +993,23 @@ pub fn check(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> Vec<String>
         {
             continue;
         }
-        let formals = ports.iter().map(|p| p.name.name.clone()).collect();
-        let stmts: Vec<&Statement> = items.iter().collect();
-        add(
-            body_refs(&stmts, formals),
-            parent(key).unwrap_or("").to_string(),
-            None,
-            None,
-        );
+        let scope = parent(key).unwrap_or("").to_string();
+        if let Some(dctx) = dctx {
+            let ptr = std::sync::Arc::as_ptr(items.as_arc()) as usize;
+            let refs = subr_memo
+                .entry(ptr)
+                .or_insert_with(|| {
+                    let formals = ports.iter().map(|p| p.name.name.clone()).collect();
+                    let stmts: Vec<&Statement> = items.iter().collect();
+                    body_refs(&stmts, formals)
+                })
+                .clone();
+            add(refs, scope, Some(dctx.ctx.owner.as_str()), Some(dctx.ctx.as_ref()));
+        } else {
+            let formals = ports.iter().map(|p| p.name.name.clone()).collect();
+            let stmts: Vec<&Statement> = items.iter().collect();
+            add(body_refs(&stmts, formals), scope, None, None);
+        }
     }
     for (key, body) in &elab.property_decls {
         let mut refs = Vec::new();

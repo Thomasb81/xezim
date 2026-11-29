@@ -25,6 +25,8 @@ mod compiled_sformatf_native;
 mod display_only_always;
 #[path = "strings/dpi_actual_context_width.rs"]
 mod dpi_actual_context_width;
+#[path = "strings/dpi_c_sources.rs"]
+mod dpi_c_sources;
 #[path = "strings/dpi_child_module_import.rs"]
 mod dpi_child_module_import;
 #[path = "strings/dpi_export_task_waits.rs"]
@@ -33,6 +35,8 @@ mod dpi_export_task_waits;
 mod dpi_export_types;
 #[path = "strings/dpi_integration_tests.rs"]
 mod dpi_integration_tests;
+#[path = "strings/dpi_libc_import.rs"]
+mod dpi_libc_import;
 #[path = "strings/dpi_library_loading.rs"]
 mod dpi_library_loading;
 #[path = "strings/dpi_real_int_conversion.rs"]
@@ -49,6 +53,8 @@ mod format_lrm_compliance;
 mod format_real_integral_889;
 #[path = "strings/format_sibling_fixes.rs"]
 mod format_sibling_fixes;
+#[path = "strings/fscanf_whitespace_directive_eof.rs"]
+mod fscanf_whitespace_directive_eof;
 #[path = "strings/fwrite_buffered_flush_points.rs"]
 mod fwrite_buffered_flush_points;
 #[path = "strings/fwrite_mcd_fd.rs"]
@@ -91,6 +97,10 @@ mod ref_arg_assoc_writeback;
 mod ref_arg_collection_writeback;
 #[path = "strings/review_vpi_unlabelled_block_data.rs"]
 mod review_vpi_unlabelled_block_data;
+#[path = "strings/scan_real_field_end.rs"]
+mod scan_real_field_end;
+#[path = "strings/scanf_four_state_digits.rs"]
+mod scanf_four_state_digits;
 #[path = "strings/string_eq_relational_2state.rs"]
 mod string_eq_relational_2state;
 #[path = "strings/string_index_write_frame_local.rs"]
@@ -123,18 +133,24 @@ mod system_task_gaps;
 mod uvm_dpi_driver_linkage;
 #[path = "strings/uvm_dpi_user_library_wins.rs"]
 mod uvm_dpi_user_library_wins;
+#[path = "strings/vpi_array_elem_range.rs"]
+mod vpi_array_elem_range;
 #[path = "strings/vpi_array_ports.rs"]
 mod vpi_array_ports;
 #[path = "strings/vpi_assertion_controls.rs"]
 mod vpi_assertion_controls;
 #[path = "strings/vpi_callbacks.rs"]
 mod vpi_callbacks;
+#[path = "strings/vpi_deposit_unchanged_driver.rs"]
+mod vpi_deposit_unchanged_driver;
 #[path = "strings/vpi_mcd_and_time_queries.rs"]
 mod vpi_mcd_and_time_queries;
 #[path = "strings/vpi_net_kinds.rs"]
 mod vpi_net_kinds;
 #[path = "strings/vpi_object_model_walk.rs"]
 mod vpi_object_model_walk;
+#[path = "strings/vpi_package_resolver_deposit.rs"]
+mod vpi_package_resolver_deposit;
 #[path = "strings/vpi_routines.rs"]
 mod vpi_routines;
 #[path = "strings/vpi_sva_sampling.rs"]
@@ -170,3 +186,13 @@ mod p_format_aggregates_566;
 mod format_backslash_literal;
 #[path = "strings/scan_zero_width.rs"]
 mod scan_zero_width;
+#[path = "strings/review_vpi_scoped_callee_deposit.rs"]
+mod review_vpi_scoped_callee_deposit;
+#[path = "strings/vpi_deferred_rw_writes.rs"]
+mod vpi_deferred_rw_writes;
+
+#[path = "strings/class_collection_row_format.rs"]
+mod class_collection_row_format;
+
+#[path = "strings/vpi_shortreal_force.rs"]
+mod vpi_shortreal_force;

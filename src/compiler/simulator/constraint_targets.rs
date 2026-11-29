@@ -335,7 +335,7 @@ impl Simulator {
         while let Some(cn) = cur {
             let cd = self.module.classes.get(&cn)?;
             if let Some(sig) = cd.properties.get(prop) {
-                let mut tn = sig.type_name.clone();
+                let mut tn = sig.type_name.as_deref().cloned();
                 // A member whose declared type is a class TYPE PARAMETER
                 // (e.g. `REQ req` in `uvm_sequence #(trans)`) is not itself a
                 // registered class — `classes.contains_key` below would drop
@@ -443,7 +443,7 @@ impl Simulator {
         while let Some(cn) = cur {
             let cd = self.module.classes.get(cn)?;
             if let Some(sig) = cd.properties.get(prop) {
-                let mut tn = sig.type_name.clone();
+                let mut tn = sig.type_name.as_deref().cloned();
                 if let Some(raw) = &tn {
                     let resolved = owner
                         .and_then(|h| self.ancestor_type_param_binding(h, &cn, raw))
@@ -896,12 +896,25 @@ impl Simulator {
         if self.is_string_keyed_array(scoped) {
             return Self::name_key_value(key);
         }
-        let (kw, signed) = self.assoc_index_width_for(scoped).unwrap_or((32, false));
+        // Some flattened struct-member stores carry keys but no index
+        // metadata. Preserve the stored sign and the full index in that case.
+        let (kw, signed) = self.assoc_index_width_for(scoped).unwrap_or_else(|| {
+            if key.starts_with('-') {
+                (if key.parse::<i32>().is_ok() { 32 } else { 64 }, true)
+            } else {
+                (if key.parse::<u32>().is_ok() { 32 } else { 64 }, false)
+            }
+        });
         if kw > 64 {
             // Wide numeric keys are keyed by hex digits.
             return Value::from_str_radix(key, 16, kw);
         }
-        let mut v = Value::from_u64(key.parse::<i64>().unwrap_or(0) as u64, kw);
+        let bits = if signed {
+            key.parse::<i64>().unwrap_or(0) as u64
+        } else {
+            key.parse::<u64>().unwrap_or(0)
+        };
+        let mut v = Value::from_u64(bits, kw);
         v.is_signed = signed;
         v
     }
@@ -1253,7 +1266,7 @@ impl Simulator {
             } else {
                 self.resize_coll(&c.scoped, n);
             }
-            self.module.dynamic_arrays.insert(c.scoped.clone());
+            class_metadata!(self.module.dynamic_arrays, insert(c.scoped.clone()));
             if c.nested {
                 for i in 0..n {
                     let row = format!("{}[{}]", c.scoped, i);
@@ -1264,7 +1277,7 @@ impl Simulator {
                         PickedSize::Impossible => return false,
                     };
                     self.resize_coll(&row, m);
-                    self.module.dynamic_arrays.insert(row);
+                    class_metadata!(self.module.dynamic_arrays, insert(row));
                 }
             }
         }
@@ -1320,8 +1333,8 @@ impl Simulator {
         if c.row_tail == Some(RowTail::Dyn) {
             for i in old.min(n)..n {
                 let row = format!("{}[{}]", c.scoped, i);
-                self.module.dynamic_arrays.insert(row.clone());
-                self.module.arrays.insert(row.clone(), (0, 63, c.width));
+                class_metadata!(self.module.dynamic_arrays, insert(row.clone()));
+                class_metadata!(self.module.arrays, insert(row.clone(), (0, 63, c.width)));
                 self.set_queue_size(&row, 0);
             }
         }
@@ -1402,7 +1415,7 @@ impl Simulator {
                 if total == 0 {
                     break;
                 }
-                let mut draw = self.rng.gen_range(0..total);
+                let mut draw = self.cur_rng().gen_range(0..total);
                 let Some(&(l, h, _)) = items.iter().find(|&&(_, _, m)| {
                     let hit = draw < m;
                     draw = draw.saturating_sub(m);
@@ -1410,19 +1423,27 @@ impl Simulator {
                 }) else {
                     break;
                 };
-                let n = if h > l { self.rng.gen_range(l..=h) } else { l };
+                let n = if h > l {
+                    self.cur_rng().gen_range(l..=h)
+                } else {
+                    l
+                };
                 if admits(n) {
                     return PickedSize::Size(n.min(Self::MAX_TRIAL_EQ_SIZE));
                 }
             }
         }
         if !ranges.is_empty() {
-            let (l, h) = ranges[self.rng.gen_range(0..ranges.len())];
-            return PickedSize::Size(if h > l { self.rng.gen_range(l..=h) } else { l });
+            let (l, h) = ranges[self.cur_rng().gen_range(0..ranges.len())];
+            return PickedSize::Size(if h > l {
+                self.cur_rng().gen_range(l..=h)
+            } else {
+                l
+            });
         }
         if bounded && lo_b <= hi_b {
             return PickedSize::Size(if hi_b > lo_b {
-                self.rng.gen_range(lo_b..=hi_b)
+                self.cur_rng().gen_range(lo_b..=hi_b)
             } else {
                 lo_b
             });
@@ -1762,13 +1783,13 @@ impl Simulator {
         } else {
             (1u64 << width) - 1
         };
-        let mut v = self.rng.r#gen::<u64>() & mask;
+        let mut v = self.cur_rng().r#gen::<u64>() & mask;
         if mask > 0 {
             for _ in 0..8 {
                 if Some(v) != prev {
                     break;
                 }
-                v = self.rng.r#gen::<u64>() & mask;
+                v = self.cur_rng().r#gen::<u64>() & mask;
             }
         }
         if width <= 64 {
@@ -1783,7 +1804,7 @@ impl Simulator {
         let mut acc = Value::from_u64(v, width);
         let mut bit = 64u32;
         while bit < width {
-            let chunk: u64 = self.rng.r#gen();
+            let chunk: u64 = self.cur_rng().r#gen();
             let n = (width - bit).min(64);
             for k in 0..n {
                 if (chunk >> k) & 1 == 1 {
@@ -2080,8 +2101,12 @@ impl Simulator {
                 self.draw_elem(width, None)
             } else {
                 use rand::Rng;
-                let (l, h) = allowed[self.rng.gen_range(0..allowed.len())];
-                let v = if h > l { self.rng.gen_range(l..=h) } else { l };
+                let (l, h) = allowed[self.cur_rng().gen_range(0..allowed.len())];
+                let v = if h > l {
+                    self.cur_rng().gen_range(l..=h)
+                } else {
+                    l
+                };
                 Value::from_u64(v, width)
             };
             self.write_coll_elem(elem_key, cand);
@@ -2305,7 +2330,7 @@ impl Simulator {
                             let p = if lo == hi {
                                 lo
                             } else {
-                                self.rng.gen_range(lo..=hi)
+                                self.cur_rng().gen_range(lo..=hi)
                             };
                             self.write_coll_elem(elem_key, Value::from_u64(p as u64, width));
                             false
@@ -3236,8 +3261,12 @@ impl Simulator {
             // sweep so a tight domain still converges.
             let mut pick: Option<u64> = None;
             for _ in 0..256 {
-                let (l, h) = domain[self.rng.gen_range(0..domain.len())];
-                let v = if h > l { self.rng.gen_range(l..=h) } else { l };
+                let (l, h) = domain[self.cur_rng().gen_range(0..domain.len())];
+                let v = if h > l {
+                    self.cur_rng().gen_range(l..=h)
+                } else {
+                    l
+                };
                 if !used.contains(&v) {
                     pick = Some(v);
                     break;

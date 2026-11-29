@@ -122,13 +122,17 @@ impl Simulator {
             _ => return None,
         };
         let (arr, lm, filter, iter) = self.locator_call(recv)?;
-        let tmp = format!("__xz_locator_{:p}", func);
         let picks = self.locator_indices_named(&arr, &lm, filter.as_ref(), iter.as_deref());
-        self.materialize_locator(&tmp, &arr, &lm, &picks);
+        let tmp = self.materialize_locator_temp(&arr, &lm, &picks);
         Some((tmp, mname))
     }
 
     pub(super) fn eval_call_inner(&mut self, func: &Expression, args: &[Expression]) -> Value {
+        if args.is_empty()
+            && let Some(value) = self.reduction_iterator_method(func)
+        {
+            return value;
+        }
         // §11.4.1, §7.8.7: a receiver's selects (`m[f()].push_back(x)`) are
         // evaluated once; the dispatch below resolves the receiver several
         // times, so a side-effecting select is folded to its value first.
@@ -208,10 +212,12 @@ impl Simulator {
             }
         }
         // §7.12.1, §7.10.2: a method on a locator call's result queue.
-        if let Some((tmp, mname)) = self.locator_result_temp(func)
-            && let Some(v) = self.eval_builtin_method(&tmp, mname, args)
-        {
-            return v;
+        if let Some((tmp, mname)) = self.locator_result_temp(func) {
+            let value = self.eval_builtin_method(&tmp, mname, args);
+            self.cleanup_dyn_storage(&tmp);
+            if let Some(value) = value {
+                return value;
+            }
         }
         // Normalize away Specialization wrappers for dispatch shape-matching
         // (the `#(...)` text is retained in the original AST + `current_spec`
@@ -448,18 +454,11 @@ impl Simulator {
                         if self.module.classes.contains_key(cls)
                             && self.member_is_static_coll(cls, coll)
                         {
-                            recv_name = if self.static_coll_name_collides(coll) {
+                            recv_name = if self.static_coll_name_collides(coll)
+                                || self.class_is_parameterized(cls)
+                            {
                                 self.static_prop_key(cls, coll)
                                     .unwrap_or_else(|| coll.to_string())
-                            } else if self.class_is_parameterized(cls) {
-                                // PARAMETERIZED class: statics live
-                                // per-specialization, resolved from the
-                                // qualified form via `current_spec` (§8.25);
-                                // collapsing to the bare name would drop the
-                                // specialization and miss the store (e.g.
-                                // `config_db#(int)::m_rsc` flattens to
-                                // `config_db.m_rsc`, `#(int)` stripped).
-                                recv_name
                             } else {
                                 coll.to_string()
                             };
@@ -1249,6 +1248,8 @@ impl Simulator {
             // `tolower`/`toupper` must win over the string builtin.
             if matches!(mname, "tolower" | "toupper")
                 && args.is_empty()
+                && (!matches!(expr.kind, ExprKind::Index { .. })
+                    || self.expr_is_string_valued(expr))
                 && !self.class_expr_has_method(expr, mname)
             {
                 let s = self.eval_expr(expr).to_sv_string();
@@ -1269,7 +1270,9 @@ impl Simulator {
                     | "bintoa"
                     | "realtoa"
                     | "atoreal"
-            ) && !self.class_expr_has_method(expr, mname)
+            ) && (!matches!(expr.kind, ExprKind::Index { .. })
+                    || self.expr_is_string_valued(expr))
+                && !self.class_expr_has_method(expr, mname)
             {
                 if let Some(v) = self.string_method(expr, mname, args) {
                     return v;
@@ -1280,6 +1283,8 @@ impl Simulator {
             // Guarded against a user class method of the same name.
             if matches!(mname, "atoi" | "atohex" | "atooct" | "atobin")
                 && args.is_empty()
+                && (!matches!(expr.kind, ExprKind::Index { .. })
+                    || self.expr_is_string_valued(expr))
                 && !self.class_expr_has_method(expr, mname)
             {
                 let s = self.eval_expr(expr).to_sv_string();
@@ -1347,8 +1352,9 @@ impl Simulator {
                         if matches!(mname, "push_back" | "push_front" | "insert")
                             && !self.is_declared_row(&cn)
                         {
-                            self.module.dynamic_arrays.insert(cn.clone());
-                            self.module.arrays.entry(cn.clone()).or_insert((0, 63, 32));
+                            class_metadata!(self.module.dynamic_arrays, insert(cn.clone()));
+                            class_metadata!(self.module.arrays, entry(cn.clone()))
+                                .or_insert((0, 63, 32));
                         }
                         if let Some(res) = self.eval_builtin_method(&cn, mname, args) {
                             return res;
@@ -1366,7 +1372,7 @@ impl Simulator {
                             && (self.module.dynamic_arrays.contains(&cn)
                                 || self.signals.contains_key(&format!("{}.size", cn)))
                         {
-                            self.module.dynamic_arrays.insert(cn.clone());
+                            class_metadata!(self.module.dynamic_arrays, insert(cn.clone()));
                             if let Some(res) = self.eval_builtin_method(&cn, mname, args) {
                                 return res;
                             }
@@ -1562,6 +1568,8 @@ impl Simulator {
                             .unwrap();
                         if let Some(arg) = args.first() {
                             self.mbx_assign_delivered(arg, &val, true);
+                        } else {
+                            self.discard_mailbox_pattern(&val);
                         }
                         self.admit_mailbox_put_waiter(handle);
                         return Value::zero(32);
@@ -1602,10 +1610,13 @@ impl Simulator {
                 // must fall through to normal method dispatch.
                 if self.mailboxes.contains_key(&handle) {
                     let val = self.mailboxes.get_mut(&handle).and_then(|q| q.pop_front());
-                    if let (Some(v), Some(arg)) = (val, args.first()) {
-                        self.mbx_assign_delivered(arg, &v, true);
-                        self.admit_mailbox_put_waiter(handle);
-                        return Value::from_u64(1, 32);
+                    if let Some(v) = val {
+                        if let Some(arg) = args.first() {
+                            self.mbx_assign_delivered(arg, &v, true);
+                            self.admit_mailbox_put_waiter(handle);
+                            return Value::from_u64(1, 32);
+                        }
+                        self.discard_mailbox_pattern(&v);
                     }
                     return Value::zero(32);
                 }
@@ -1972,10 +1983,8 @@ impl Simulator {
                 if self.is_static_method(&base_cls, &member.name) {
                     // §8.25: same as the flattened `req::get_type()` arm — a
                     // static method through a null receiver declared with a
-                    // SPECIALIZATION runs in that specialization's context
-                    // (the body's bare self-references denote the current
-                    // specialization). Seed `current_spec` from the declared
-                    // type; the live-object recovery inside
+                    // specialization uses its bound type parameters. Seed
+                    // `current_spec` from the declared type because
                     // `exec_static_method_via_object` cannot see a null handle.
                     let saved_spec = if handle == 0 {
                         // A variable receiver's declaration names its
@@ -2550,12 +2559,9 @@ impl Simulator {
                 let name = &path[0].name.name;
                 if name.starts_with('$') {
                     return match name.as_str() {
-                        "$time" => Value::from_u64(self.time_in_current_unit().round() as u64, 64),
+                        "$time" => Value::from_u64(self.rounded_time_in_current_unit(), 64),
                         "$realtime" => Value::from_f64(self.time_in_current_unit()),
-                        "$stime" => Value::from_u64(
-                            (self.time_in_current_unit().round() as u64) & 0xFFFF_FFFF,
-                            32,
-                        ),
+                        "$stime" => Value::from_u64(self.rounded_time_in_current_unit(), 32),
                         "$inferred_clock" | "$inferred_disable" if sv_parser::is_sv2023() => {
                             Value::from_u64(0, 1)
                         }
@@ -3364,12 +3370,8 @@ impl Simulator {
                             // receiver whose declared type is a SPECIALIZATION
                             // (`req::get_type()` where req is declared
                             // `C#(T)` — `uvm_create_on`'s shape) runs in that
-                            // specialization's context: the body's bare
-                            // self-references (the `C` type argument of a
-                            // member typedef like
-                            // `uvm_object_registry#(C,"C") type_id`, written by
-                            // `uvm_object_utils(C)`) denote the CURRENT
-                            // specialization, not the default. The live-object
+                            // specialization's context for explicit type
+                            // arguments such as C#(T). The live-object
                             // spec recovery in `exec_static_method_via_object`
                             // cannot see a null handle, so seed `current_spec`
                             // from the DECLARED type here.
@@ -3609,7 +3611,11 @@ impl Simulator {
                 return self.instantiate_covergroup(&cg_def, args);
             }
             // DPI import call — through an instance path (`u_a.c_fn()`), the
-            // call runs in that instance's scope (§35.5.3).
+            // call runs in that instance's scope (§35.5.3). The prefix is
+            // looked up in the sorted instance index: every dotted call that
+            // gets this far comes here, a package call `p::f()` among them,
+            // and scanning every instance per call was a measurable part of
+            // a run on a design with thousands.
             let via: Option<String> = (hier.path.len() > 1)
                 .then(|| {
                     hier.path[..hier.path.len() - 1]
@@ -3618,7 +3624,7 @@ impl Simulator {
                         .collect::<Vec<_>>()
                         .join(".")
                 })
-                .filter(|p| self.module.instances.iter().any(|i| &i.path == p));
+                .filter(|p| self.instance_by_path(p).is_some());
             if let Some(v) = self.exec_dpi_import_call_in(name, args, via.as_deref()) {
                 return v;
             }

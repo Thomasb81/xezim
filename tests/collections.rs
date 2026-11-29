@@ -11,6 +11,8 @@
 //! plain `mod x;` beside itself, not into `tests/<group>/`. To add a test,
 //! drop the file in this group's directory and add one entry here.
 
+#[path = "collections/bounded_class_queues.rs"]
+mod bounded_class_queues;
 #[path = "collections/struct_copy_selector.rs"]
 mod struct_copy_selector;
 
@@ -54,6 +56,8 @@ mod dyn_array_of_mailboxes;
 mod fixed_array_member_initializer;
 #[path = "collections/fixed_array_member_pattern_forms.rs"]
 mod fixed_array_member_pattern_forms;
+#[path = "collections/fixed_array_row_copy_order.rs"]
+mod fixed_array_row_copy_order;
 #[path = "collections/foreach_assoc_key_types.rs"]
 mod foreach_assoc_key_types;
 #[path = "collections/foreach_blocking_resume.rs"]
@@ -72,6 +76,10 @@ mod mailbox_bounded;
 mod mailbox_handle_named_like_struct;
 #[path = "collections/member_off_handle_collection_elem.rs"]
 mod member_off_handle_collection_elem;
+#[path = "collections/member_read_effect_select.rs"]
+mod member_read_effect_select;
+#[path = "collections/binary_operand_effect_select.rs"]
+mod binary_operand_effect_select;
 #[path = "classes/compiled_method_test_env.rs"]
 mod compiled_method_test_env;
 #[path = "collections/bits_dynamic_operand.rs"]
@@ -129,6 +137,8 @@ mod with_clause_class_receivers;
 
 #[path = "collections/queue_dyn_write_semantics.rs"]
 mod queue_dyn_write_semantics;
+#[path = "collections/nested_collection_patterns.rs"]
+mod nested_collection_patterns;
 
 #[path = "collections/assoc_of_struct.rs"]
 mod assoc_of_struct;
@@ -160,6 +170,8 @@ mod queue_concat_index_prefilled_prefix;
 mod std_randomize_multidim;
 #[path = "collections/queue_struct_pop.rs"]
 mod queue_struct_pop;
+#[path = "collections/queue_of_fixed_rows_pop.rs"]
+mod queue_of_fixed_rows_pop;
 #[path = "collections/deferred_retsnap_slow_path.rs"]
 mod deferred_retsnap_slow_path;
 #[path = "collections/assoc_locator_methods.rs"]
@@ -226,6 +238,8 @@ mod dyn_row_print_order_597;
 
 #[path = "collections/row_of_2d_array_assign.rs"]
 mod row_of_2d_array_assign;
+#[path = "collections/row_value_into_collection_rows.rs"]
+mod row_value_into_collection_rows;
 
 #[path = "collections/conditional_aggregate_659.rs"]
 mod conditional_aggregate_659;
@@ -329,8 +343,14 @@ mod assoc_elem_select_read;
 mod assoc_packed_elem;
 #[path = "collections/packed_struct_member_idx_select.rs"]
 mod packed_struct_member_idx_select;
+#[path = "collections/real_unpacked_concat_items.rs"]
+mod real_unpacked_concat_items;
+#[path = "collections/review_unpacked_concat_1322.rs"]
+mod review_unpacked_concat_1322;
 #[path = "collections/unpacked_case_compare.rs"]
 mod unpacked_case_compare;
+#[path = "collections/unpacked_concat_fixed_row.rs"]
+mod unpacked_concat_fixed_row;
 #[path = "collections/unpacked_row_pattern_store.rs"]
 mod unpacked_row_pattern_store;
 #[path = "collections/unpacked_row_pattern_followups.rs"]
@@ -375,13 +395,47 @@ mod review_queue_of_queues_push_1086;
 mod assoc_struct_delete_1124;
 #[path = "collections/review_typedef_row_class_properties_216.rs"]
 mod review_typedef_row_class_properties_216;
+#[path = "collections/queue_of_fixed_rows_dollar_foreach.rs"]
+mod queue_of_fixed_rows_dollar_foreach;
 
 #[path = "collections/dyn_array_of_dyn_array_rows.rs"]
 mod dyn_array_of_dyn_array_rows;
 
 #[path = "collections/pattern_array_items.rs"]
 mod pattern_array_items;
+#[path = "collections/pattern_replication_evaluated_once.rs"]
+mod pattern_replication_evaluated_once;
+#[path = "collections/pattern_struct_array_and_slice_items.rs"]
+mod pattern_struct_array_and_slice_items;
+#[path = "collections/pattern_struct_element_items.rs"]
+mod pattern_struct_element_items;
 #[path = "collections/struct_concat_forms.rs"]
 mod struct_concat_forms;
 #[path = "collections/queue_front_shift.rs"]
 mod queue_front_shift;
+#[path = "collections/stream_with_range_1197.rs"]
+mod stream_with_range_1197;
+#[path = "collections/stream_with_range_unpack.rs"]
+mod stream_with_range_unpack;
+#[path = "collections/pattern_self_read.rs"]
+mod pattern_self_read;
+#[path = "collections/pattern_self_read_scopes.rs"]
+mod pattern_self_read_scopes;
+#[path = "collections/queue_pop_drain_loop_1210.rs"]
+mod queue_pop_drain_loop_1210;
+#[path = "collections/unpacked_concat_targets.rs"]
+mod unpacked_concat_targets;
+#[path = "collections/concat_operand_effects.rs"]
+mod concat_operand_effects;
+#[path = "collections/review_queue_rows_dollar_pop.rs"]
+mod review_queue_rows_dollar_pop;
+#[path = "collections/real_reduction_with.rs"]
+mod real_reduction_with;
+#[path = "collections/local_coll_elem_compare_1497.rs"]
+mod local_coll_elem_compare_1497;
+
+#[path = "collections/row_read_operands.rs"]
+mod row_read_operands;
+
+#[path = "collections/dynamic_row_input_foreach.rs"]
+mod dynamic_row_input_foreach;

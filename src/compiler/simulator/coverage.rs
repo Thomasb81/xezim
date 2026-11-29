@@ -2,7 +2,438 @@
 
 use super::*;
 
+struct CrossAxis {
+    shape: CpShape,
+    real: bool,
+}
+
+// A sign or parentheses do not introduce arithmetic rounding into a literal bound.
+fn literal_bound(e: &Expression) -> bool {
+    use crate::ast::expr::UnaryOp;
+    match &e.kind {
+        ExprKind::Number(_) => true,
+        ExprKind::Paren(inner)
+        | ExprKind::Unary {
+            op: UnaryOp::Plus | UnaryOp::Minus,
+            operand: inner,
+        } => literal_bound(inner),
+        _ => false,
+    }
+}
+
+// Resolve lo + i * width from the shortest round-trip decimal operands.
+// This keeps 3 * 0.1 at the same binary64 boundary as the literal 0.3,
+// including after cancellation when a range crosses zero (§19.5.1).
+fn decimal_steps(lo: f64, width: f64) -> Option<(i128, i128, i32)> {
+    fn parts(v: f64) -> Option<(i128, i32)> {
+        let text = format!("{v:e}");
+        let (digits, exp) = text.split_once('e')?;
+        let fraction = digits.split_once('.').map_or(0, |(_, f)| f.len() as i32);
+        Some((
+            digits.replace('.', "").parse().ok()?,
+            exp.parse::<i32>().ok()? - fraction,
+        ))
+    }
+    // Small integer operands already have an exact common scale.
+    if lo.abs() <= (1u64 << 53) as f64
+        && width <= (1u64 << 53) as f64
+        && lo.fract() == 0.0
+        && width.fract() == 0.0
+    {
+        return Some((lo as i128, width as i128, 0));
+    }
+    let (low, le) = parts(lo)?;
+    let (step, we) = parts(width)?;
+    let exp = if low == 0 { we } else { le.min(we) };
+    let scale = |n: i128, e: i32| {
+        if n == 0 {
+            Some(0)
+        } else {
+            n.checked_mul(10_i128.checked_pow((e - exp) as u32)?)
+        }
+    };
+    Some((scale(low, le)?, scale(step, we)?, exp))
+}
+
+fn interval_boundary(lo: f64, width: f64, decimal: Option<(i128, i128, i32)>, i: u64) -> f64 {
+    if let Some((low, step, exp)) = decimal
+        && let Some(value) = step
+            .checked_mul(i128::from(i))
+            .and_then(|n| low.checked_add(n))
+    {
+        if exp == 0 {
+            return value as f64;
+        }
+        if let Ok(bound) = format!("{value}e{exp}").parse() {
+            return bound;
+        }
+    }
+    // A common decimal scale can overflow. Compute the binary64 boundary
+    // with one rounding so distinct adjacent real samples stay distinct.
+    (i as f64).mul_add(width, lo)
+}
+
+#[derive(Clone, Copy)]
+enum SampleType {
+    Real,
+    Integral(u32, bool),
+    Other,
+}
+
 impl Simulator {
+    /// Resolve a formal where the covergroup was declared (§19.8.1).
+    fn cg_sample_type(&self, group: &str, owner: Option<usize>, dt: &DataType) -> SampleType {
+        let mut dt = dt;
+        if let DataType::TypeReference {
+            name, dimensions, ..
+        } = dt
+            && dimensions.is_empty()
+            && !name.has_scope()
+        {
+            let leaf = &name.name.name;
+            if let Some((class, _)) = group.rsplit_once("::") {
+                if let Some(bound) = owner.and_then(|h| self.obj_type_param(h, class, leaf)) {
+                    if self.concrete_type_real(&bound) {
+                        return SampleType::Real;
+                    }
+                    if let Some(w) = self.concrete_type_width(&bound) {
+                        return SampleType::Integral(
+                            w,
+                            self.concrete_type_signed(&bound).unwrap_or(false),
+                        );
+                    }
+                }
+                if let Some(local) = self.class_local_typedef(class, leaf) {
+                    dt = local;
+                }
+            } else if let Some((scope, _)) = group.rsplit_once('.')
+                && let Some(local) = self.module.typedef_types.get(&format!("{scope}.{leaf}"))
+            {
+                dt = local;
+            }
+        }
+        if super::elaborate::is_type_real_resolved(dt, &self.module.typedef_types) {
+            SampleType::Real
+        } else if let Some((w, signed)) = self.scalar_formal_integral(dt) {
+            SampleType::Integral(w, signed)
+        } else {
+            SampleType::Other
+        }
+    }
+
+    fn cg_real_points(
+        &mut self,
+        def: &CovergroupDeclaration,
+        owner: Option<usize>,
+    ) -> HashSet<String> {
+        // Give expression type inference the declared formals, including when
+        // the coverage query precedes the first sample.
+        let mut frame = HashMap::default();
+        if let Some(obj) = owner
+            .and_then(|h| self.heap.get(h))
+            .and_then(Option::as_ref)
+        {
+            for name in obj.properties.keys() {
+                let real = self
+                    .class_property_decl_type(&obj.class_name, name)
+                    .is_some_and(|(dt, dims)| {
+                        dims.is_empty()
+                            && matches!(
+                                self.cg_sample_type(&def.name.name, owner, &dt),
+                                SampleType::Real
+                            )
+                    });
+
+                frame.insert(
+                    name.clone(),
+                    if real {
+                        Value::from_f64(0.0)
+                    } else {
+                        Value::zero(1)
+                    },
+                );
+            }
+        }
+        for port in def.ports.iter().chain(&def.sample_ports) {
+            let value = match self.cg_sample_type(&def.name.name, owner, &port.data_type) {
+                SampleType::Real => Value::from_f64(0.0),
+                _ => Value::zero(1),
+            };
+            frame.insert(port.name.name.clone(), value);
+        }
+        let scope = def
+            .name
+            .name
+            .rsplit_once('.')
+            .filter(|_| !def.name.name.contains("::"));
+        let saved_hint =
+            scope.map(|(scope, _)| self.name_resolve_hint.replace(Some(scope.to_owned())));
+        self.push_local_frame(frame);
+        let points = def
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                CovergroupItem::Coverpoint(cp)
+                    if cp.is_real || self.expr_is_real_static(&cp.expr) =>
+                {
+                    Some(Self::cg_point_name(cp))
+                }
+                _ => None,
+            })
+            .collect();
+        self.pop_local_frame();
+        if let Some(hint) = saved_hint {
+            *self.name_resolve_hint.borrow_mut() = hint;
+        }
+        points
+    }
+
+    // Preserve numeric order in the interval representation shared with
+    // integral bins. Both signed zeroes denote the same sample.
+    fn cg_real_key(f: f64) -> Option<i64> {
+        if f.is_nan() {
+            return None;
+        }
+        let bits = (if f == 0.0 { 0.0 } else { f }).to_bits() as i64;
+        Some(if bits < 0 {
+            i64::MIN.wrapping_sub(bits)
+        } else {
+            bits
+        })
+    }
+
+    fn cg_real_bound(e: &Expression, dollar: f64, env: &super::elaborate::ParamEnv) -> Option<f64> {
+        if matches!(e.kind, ExprKind::Dollar) {
+            return Some(dollar);
+        }
+        let v = super::elaborate::eval_const_expr_val_env(e, env);
+        (!v.has_xz()).then(|| {
+            let f = v.to_f64();
+            if f == 0.0 { 0.0 } else { f }
+        })
+    }
+
+    fn cg_real_value_range(
+        r: &ConstraintRange,
+        env: &super::elaborate::ParamEnv,
+    ) -> Option<(f64, f64)> {
+        let (lo, hi) = match r {
+            ConstraintRange::Value(e) => {
+                let v = Self::cg_real_bound(e, f64::NAN, env)?;
+                (v, v)
+            }
+            ConstraintRange::Range { lo, hi } => (
+                Self::cg_real_bound(lo, f64::NEG_INFINITY, env)?,
+                Self::cg_real_bound(hi, f64::INFINITY, env)?,
+            ),
+        };
+        (!lo.is_nan() && !hi.is_nan()).then_some((lo, hi))
+    }
+
+    fn cg_real_ranges(
+        &self,
+        values: &[ConstraintRange],
+        ctor: &[(String, Value)],
+    ) -> Vec<(i64, i64)> {
+        let params: HashMap<String, Value> = ctor.iter().cloned().collect();
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &params,
+        };
+        values
+            .iter()
+            .filter_map(|r| {
+                let (lo, hi) = Self::cg_real_value_range(r, &env)?;
+                (lo <= hi).then_some((Self::cg_real_key(lo)?, Self::cg_real_key(hi)?))
+            })
+            .collect()
+    }
+
+    /// §19.5.1: distribute whole real intervals and singletons in declaration
+    /// order. The ranges in CgBin are inclusive ordered keys, even for a
+    /// half-open interval. Its counter name retains the original endpoints.
+    fn cg_real_array_bins(
+        &self,
+        def: &CovergroupDeclaration,
+        cp: &crate::ast::decl::Coverpoint,
+        bin: &crate::ast::decl::CoverBin,
+        base: &str,
+        ctor: &[(String, Value)],
+        sample: Option<f64>,
+    ) -> Option<Vec<CgBin>> {
+        if bin.is_wildcard || bin.with_filter.is_some() || !bin.transitions.is_empty() {
+            return None;
+        }
+        let params = ctor.iter().cloned().collect();
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &params,
+        };
+        // §19.7.1, Table 19-4: the group width is inherited unless the point overrides it.
+        let option = cp
+            .options
+            .iter()
+            .find(|(n, _)| n == "real_interval")
+            .map(|(_, e)| e)
+            .or_else(|| {
+                def.items.iter().find_map(|it| match it {
+                    CovergroupItem::TypeOption { name, val } if name == "real_interval" => {
+                        Some(val)
+                    }
+                    _ => None,
+                })
+            });
+        let width = match option {
+            Some(e) => Self::cg_real_bound(e, f64::NAN, &env)?,
+            None => 1.0,
+        };
+        if !(width.is_finite() && width > 0.0) {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for r in &bin.values {
+            let (lo, hi) = Self::cg_real_value_range(r, &env)?;
+            if lo > hi {
+                continue; // §11.4.13: a reversed range is empty.
+            }
+            segments.push((r, lo, hi, 1, None));
+        }
+        if sample.is_some_and(|v| !segments.iter().any(|&(_, lo, hi, _, _)| lo <= v && v <= hi)) {
+            return Some(Vec::new());
+        }
+        let mut total = 0u64;
+        for (r, lo, hi, count, decimal) in &mut segments {
+            let (lo, hi) = (*lo, *hi);
+            if lo.is_finite() && hi.is_finite() && lo < hi {
+                // Count from the original low bound to avoid cumulative drift.
+                let span = hi - lo;
+                let steps = if span.is_infinite() {
+                    hi / width - lo / width
+                } else {
+                    span / width
+                }
+                .floor();
+                // Decline a partition finer than the representable spacing:
+                // rounding can otherwise assign the low endpoint to a later slot.
+                let spacing = (lo.next_up() - lo).max(hi - hi.next_down());
+                if width < spacing || steps >= (1u64 << 53) as f64 {
+                    return None;
+                }
+                let steps = steps as u64;
+                let check_edge = steps != 0 && span / steps as f64 != width;
+                if check_edge || (steps > 1 && sample.is_none_or(|v| lo <= v && v <= hi)) {
+                    *decimal = decimal_steps(lo, width);
+                }
+                // §19.5.1: LO + N*W and HI - N*W may round at both the
+                // multiplication and the bound. Preserve an explicit literal
+                // remainder when neither bound came from a computation.
+                let partial = check_edge && {
+                    let slack = match r {
+                        ConstraintRange::Range { lo, hi }
+                            if literal_bound(lo) && literal_bound(hi) =>
+                        {
+                            0.0
+                        }
+                        _ => {
+                            // At f64::MAX only the lower neighbor is finite.
+                            let ulp = if width == f64::MAX {
+                                width - width.next_down()
+                            } else {
+                                width.next_up() - width
+                            };
+                            steps as f64 * ulp + 2.0 * spacing
+                        }
+                    };
+                    hi - interval_boundary(lo, width, *decimal, steps) > slack
+                };
+                *count = (steps + u64::from(partial)).max(1);
+            }
+            total = total.checked_add(*count)?;
+        }
+        let n = match &bin.array_size {
+            Some(e) => u64::try_from(self.cg_const_i64(e, ctor)?).ok()?,
+            None => total.max(1),
+        };
+        // Bound materialization as for integral open arrays. A fixed bin can
+        // span many more intervals because its adjacent ranges coalesce.
+        if n == 0 || total.min(n) > 1 << 20 {
+            return None;
+        }
+        let per = (total / n).max(1);
+        let mut bins: Vec<CgBin> = Vec::new();
+        let mut seen = HashSet::default();
+        let mut offset = 0;
+        let mut previous = None;
+        for (r, lo, hi, count, decimal) in segments {
+            let start = offset;
+            offset += count;
+            if sample.is_some_and(|value| value < lo || value > hi) {
+                continue;
+            }
+            let single = matches!(r, ConstraintRange::Value(_));
+            let boundary = |i: u64| match i {
+                0 => lo,
+                i if i == count => hi,
+                i => interval_boundary(lo, width, decimal, i),
+            };
+            let slot = |i: u64| ((start + i) / per).min(n - 1);
+            // A sample reaches at most one slot per source range. Search the
+            // same boundaries used by a query, including its closed last bin.
+            let slots = if let Some(value) = sample {
+                let mut left = 0;
+                let mut right = count;
+                while right - left > 1 {
+                    let mid = left + (right - left) / 2;
+                    if boundary(mid) <= value {
+                        left = mid;
+                    } else {
+                        right = mid;
+                    }
+                }
+                slot(left)..=slot(left)
+            } else {
+                slot(0)..=slot(count - 1)
+            };
+            let mut edge = boundary((*slots.start() * per).saturating_sub(start));
+            for j in slots {
+                let first = edge;
+                let end = if j == n - 1 {
+                    count
+                } else {
+                    count.min((j + 1) * per - start)
+                };
+                let last = boundary(end);
+                edge = last;
+                let closed = end == count;
+                if !closed && first == last {
+                    continue; // rounded half-open interval contains no value
+                }
+                let l = Self::cg_real_key(first)?;
+                let h = Self::cg_real_key(last)?;
+                let range = (l, h - i64::from(!closed));
+                if bin.array_size.is_some() && previous == Some(j) {
+                    bins.last_mut()?.ranges.push(range);
+                } else if bin.array_size.is_some() || seen.insert((l, h, closed, single)) {
+                    let key = if bin.array_size.is_some() {
+                        format!("{base}[{j}]")
+                    } else if single {
+                        format!("{base}[{first:?}]")
+                    } else {
+                        let bracket = if closed { ']' } else { ')' };
+                        format!("{base}[{first:?}:{last:?}{bracket}")
+                    };
+                    bins.push(CgBin {
+                        key: Some(key),
+                        name: bin.name.name.clone(),
+                        ranges: vec![range],
+                    });
+                }
+                previous = Some(j);
+            }
+        }
+        Some(bins)
+    }
+
     /// The covergroup definition `new` instantiates for a type name: inside
     /// a class, the class's OWN `Class::cg` (walking `extends`) wins over
     /// the bare name, so a derived class that redeclares `cg` gets its own
@@ -150,6 +581,7 @@ impl Simulator {
             }
         }
         let instance = CovergroupInstance {
+            real_points: self.cg_real_points(cg_def, owner),
             cg_name: cg_def.name.name.clone(),
             owner,
             ctor_args: {
@@ -480,11 +912,19 @@ impl Simulator {
                             None => Value::zero(32),
                         },
                     };
-                    if let Some((w, signed)) = self.scalar_formal_integral(&port.data_type) {
-                        if w > 0 && w != v.width {
-                            v = v.resize(w);
+                    if let Some(inst) = self.cg_heap[handle].as_ref() {
+                        match self.cg_sample_type(&inst.cg_name, inst.owner, &port.data_type) {
+                            SampleType::Real => v = Value::from_f64(v.to_f64()),
+                            SampleType::Integral(w, signed) => {
+                                if v.is_real {
+                                    v = Value::from_real_wrapped(v.to_f64(), w);
+                                } else if w > 0 && w != v.width {
+                                    v = v.resize(w);
+                                }
+                                v.is_signed = signed;
+                            }
+                            SampleType::Other => {}
                         }
-                        v.is_signed = signed;
                     }
                     frame.insert(port.name.name.clone(), v);
                 }
@@ -868,8 +1308,47 @@ impl Simulator {
             .map(|i| Self::cg_bin_scope(i))
             .unwrap_or_default();
         let ctor: &[(String, Value)] = &scope;
-        let excl = self.cg_excluded_ranges(cp, ctor);
         let cp_name = Self::cg_point_name(cp);
+        if cp.is_real
+            || insts
+                .first()
+                .is_some_and(|i| i.real_points.contains(&cp_name))
+        {
+            use crate::ast::decl::CoverBinKind;
+            let excl = Self::cg_merge_ranges(
+                cp.bins
+                    .iter()
+                    .filter(|b| matches!(b.kind, CoverBinKind::Ignore | CoverBinKind::Illegal))
+                    .flat_map(|b| self.cg_real_ranges(&b.values, ctor))
+                    .collect(),
+            );
+            let mut bins = Vec::new();
+            for b in cp.bins.iter().filter(|b| b.kind == CoverBinKind::Bins) {
+                let key = format!("{}.{}", cp_name, b.name.name);
+                if b.array_form
+                    && let Some(array) = self.cg_real_array_bins(def, cp, b, &key, ctor, None)
+                {
+                    bins.extend(array);
+                } else {
+                    bins.push(CgBin {
+                        key: Some(key),
+                        name: b.name.name.clone(),
+                        ranges: self.cg_real_ranges(&b.values, ctor),
+                    });
+                }
+            }
+            bins.retain(|b| {
+                b.ranges
+                    .iter()
+                    .any(|&(lo, hi)| !excl.iter().any(|&(l, h)| l <= lo && hi <= h))
+            });
+            return CpShape {
+                bins,
+                auto: None,
+                excl,
+            };
+        }
+        let excl = self.cg_excluded_ranges(cp, ctor);
         let explicit: Vec<&crate::ast::decl::CoverBin> = cp
             .bins
             .iter()
@@ -1065,13 +1544,13 @@ impl Simulator {
 
     /// The bins a crossed item contributes (§19.6): its coverpoint's bins,
     /// or automatic bins of the sampled width for a crossed variable.
-    pub(super) fn cg_cross_axis(
+    fn cg_cross_axis(
         &self,
         def: &crate::ast::decl::CovergroupDeclaration,
         name: &str,
         insts: &[&CovergroupInstance],
         width_hint: Option<u32>,
-    ) -> CpShape {
+    ) -> CrossAxis {
         let cp = def.items.iter().find_map(|d| match d {
             CovergroupItem::Coverpoint(cp) if cp.name.as_ref().is_some_and(|n| n.name == name) => {
                 Some(cp)
@@ -1079,7 +1558,10 @@ impl Simulator {
             _ => None,
         });
         match cp {
-            Some(cp) => self.cg_point_shape(def, cp, insts, width_hint),
+            Some(cp) => CrossAxis {
+                shape: self.cg_point_shape(def, cp, insts, width_hint),
+                real: cp.is_real || insts.first().is_some_and(|i| i.real_points.contains(name)),
+            },
             None => {
                 let (space, group, nbins) =
                     Self::cg_auto_shape(Self::cg_sampled_width(name, insts, width_hint), 64);
@@ -1098,10 +1580,13 @@ impl Simulator {
                         }
                     })
                     .collect();
-                CpShape {
-                    bins,
-                    auto: Some((space, group, nbins)),
-                    excl: Vec::new(),
+                CrossAxis {
+                    real: false,
+                    shape: CpShape {
+                        bins,
+                        auto: Some((space, group, nbins)),
+                        excl: Vec::new(),
+                    },
                 }
             }
         }
@@ -1186,14 +1671,14 @@ impl Simulator {
                 // products a user bin selects belong to that bin, and the
                 // products an ignore_bins or illegal_bins selects to none;
                 // the remaining products stay automatic bins.
-                let axes: Vec<CpShape> = cr
+                let axes: Vec<CrossAxis> = cr
                     .items
                     .iter()
                     .map(|it| self.cg_cross_axis(def, &it.name, insts, None))
                     .collect();
                 let n_prod = axes
                     .iter()
-                    .fold(1u64, |t, a| t.saturating_mul(a.bins.len() as u64));
+                    .fold(1u64, |t, a| t.saturating_mul(a.shape.bins.len() as u64));
                 let mut hits: HashMap<Vec<usize>, u64> = HashMap::default();
                 for i in insts {
                     for (t, &c) in i.cross_hits.get(&cr_name).into_iter().flatten() {
@@ -1227,7 +1712,7 @@ impl Simulator {
                         }
                         for k in (0..prod.len()).rev() {
                             prod[k] += 1;
-                            if prod[k] < axes[k].bins.len() {
+                            if prod[k] < axes[k].shape.bins.len() {
                                 continue 'enumerate;
                             }
                             prod[k] = 0;
@@ -1272,10 +1757,10 @@ impl Simulator {
     /// illegal_bins selecting it removes it; otherwise the user bins that
     /// select it, else it is an automatic bin. `guards` (at sampling) masks
     /// the bins whose `iff` is false.
-    pub(super) fn cg_cross_owner(
+    fn cg_cross_owner(
         &self,
         cr: &crate::ast::decl::Cross,
-        axes: &[CpShape],
+        axes: &[CrossAxis],
         prod: &[usize],
         ctor: &[(String, Value)],
         guards: Option<&[bool]>,
@@ -1308,11 +1793,11 @@ impl Simulator {
     }
 
     /// §19.6.1 select_expression over one product of the cross's bins.
-    pub(super) fn cg_select(
+    fn cg_select(
         &self,
         sel: &crate::ast::decl::CrossSelect,
         cr: &crate::ast::decl::Cross,
-        axes: &[CpShape],
+        axes: &[CrossAxis],
         prod: &[usize],
         ctor: &[(String, Value)],
     ) -> bool {
@@ -1322,17 +1807,20 @@ impl Simulator {
                 let Some(k) = cr.items.iter().position(|i| i.name == cp.name) else {
                     return false;
                 };
-                let b = &axes[k].bins[prod[k]];
+                let b = &axes[k].shape.bins[prod[k]];
                 if bin.as_ref().is_some_and(|bn| b.name != bn.name) {
                     return false;
                 }
                 match intersect {
                     None => true,
                     Some(rs) => {
-                        let want: Vec<(i64, i64)> = rs
-                            .iter()
-                            .filter_map(|r| self.cg_range_bounds(r, ctor))
-                            .collect();
+                        let want: Vec<(i64, i64)> = if axes[k].real {
+                            self.cg_real_ranges(rs, ctor)
+                        } else {
+                            rs.iter()
+                                .filter_map(|r| self.cg_range_bounds(r, ctor))
+                                .collect()
+                        };
                         b.ranges
                             .iter()
                             .any(|&(l, h)| want.iter().any(|&(a, c)| l <= c && a <= h))
@@ -1356,11 +1844,11 @@ impl Simulator {
 
     /// `select with (expr)`: true when `expr`, with each crossed item's name
     /// bound to a value of its bin in `prod`, holds for some value tuple.
-    pub(super) fn cg_with_holds(
+    fn cg_with_holds(
         &self,
         e: &Expression,
         cr: &crate::ast::decl::Cross,
-        axes: &[CpShape],
+        axes: &[CrossAxis],
         prod: &[usize],
         ctor: &[(String, Value)],
     ) -> bool {
@@ -1371,13 +1859,13 @@ impl Simulator {
             .enumerate()
             .map(|(k, &b)| {
                 let mut vs = Vec::new();
-                'fill: for &(l, h) in &axes[k].bins[b].ranges {
+                'fill: for &(l, h) in &axes[k].shape.bins[b].ranges {
                     let mut v = l;
                     while v <= h {
                         if vs.len() >= MAX_VALUES {
                             break 'fill;
                         }
-                        if !Self::cg_in_ranges(v, &axes[k].excl) {
+                        if !Self::cg_in_ranges(v, &axes[k].shape.excl) {
                             vs.push(v);
                         }
                         v += 1;
@@ -1963,13 +2451,21 @@ impl Simulator {
     }
 
     /// The product bins (one bin index per axis) a sampled value tuple hits.
-    pub(super) fn cg_tuple_products(axes: &[CpShape], t: &[Value]) -> Vec<Vec<usize>> {
+    fn cg_tuple_products(axes: &[CrossAxis], t: &[Value]) -> Vec<Vec<usize>> {
         if t.len() != axes.len() || t.iter().any(|v| v.has_xz()) {
             return Vec::new();
         }
         let mut combos: Vec<Vec<usize>> = vec![Vec::new()];
         for (k, v) in t.iter().enumerate() {
-            let ids = Self::cg_axis_bins_of(&axes[k], v.to_u64().unwrap_or(0) as i64);
+            let value = if v.is_real {
+                Self::cg_real_key(v.to_f64())
+            } else {
+                v.to_u64().map(|i| i as i64)
+            };
+            let Some(value) = value else {
+                return Vec::new();
+            };
+            let ids = Self::cg_axis_bins_of(&axes[k].shape, value);
             let mut next = Vec::with_capacity(combos.len() * ids.len());
             for c in &combos {
                 for &id in &ids {
@@ -2080,6 +2576,7 @@ impl Simulator {
             .and_then(|x| x.as_ref())
             .map(|i| i.stopped_items.clone())
             .unwrap_or_default();
+        self.cg_sample_implicit_points(handle, &def, &stopped_items);
         for item in &def.items {
             if !stopped_items.is_empty() {
                 let item_name = match item {
@@ -2103,7 +2600,16 @@ impl Simulator {
                     }
                     let val = self.eval_expr(&cp.expr);
                     let cp_name = Self::cg_point_name(cp);
-                    let vi: Option<i64> = if val.has_xz() { None } else { val.to_i64() };
+                    let real = self.cg_heap[handle]
+                        .as_ref()
+                        .is_some_and(|i| i.real_points.contains(&cp_name));
+                    let vi = if val.has_xz() {
+                        None
+                    } else if real {
+                        Self::cg_real_key(val.to_f64())
+                    } else {
+                        val.to_i64()
+                    };
                     let ctor: Vec<(String, Value)> = self
                         .cg_heap
                         .get(handle)
@@ -2121,7 +2627,25 @@ impl Simulator {
                     });
                     let excluded = has_excl
                         && vi.is_some_and(|v| {
-                            Self::cg_in_ranges(v, &self.cg_excluded_ranges(cp, &ctor))
+                            if real {
+                                cp.bins
+                                    .iter()
+                                    .filter(|b| {
+                                        matches!(
+                                            b.kind,
+                                            crate::ast::decl::CoverBinKind::Ignore
+                                                | crate::ast::decl::CoverBinKind::Illegal
+                                        )
+                                    })
+                                    .any(|b| {
+                                        Self::cg_in_ranges(
+                                            v,
+                                            &self.cg_real_ranges(&b.values, &ctor),
+                                        )
+                                    })
+                            } else {
+                                Self::cg_in_ranges(v, &self.cg_excluded_ranges(cp, &ctor))
+                            }
                         });
                     // `default` bins count only the values no other value
                     // bin (bins, ignore_bins or illegal_bins) holds.
@@ -2138,7 +2662,29 @@ impl Simulator {
                         if !bin.transitions.is_empty() {
                             continue;
                         }
-                        let matched = if bin.is_wildcard {
+                        let array = if real
+                            && bin.array_form
+                            && vi.is_some()
+                            && bin.kind == crate::ast::decl::CoverBinKind::Bins
+                        {
+                            self.cg_real_array_bins(
+                                &def,
+                                cp,
+                                bin,
+                                &base_key,
+                                &ctor,
+                                Some(val.to_f64()),
+                            )
+                        } else {
+                            None
+                        };
+                        let matched = if let Some(bins) = &array {
+                            !bins.is_empty()
+                        } else if real {
+                            vi.is_some_and(|v| {
+                                Self::cg_in_ranges(v, &self.cg_real_ranges(&bin.values, &ctor))
+                            })
+                        } else if bin.is_wildcard {
                             // LRM §19.5 wildcard match: bit-wise compare with
                             // the bin pattern; pattern bits that are X/Z/?
                             // are don't-cares.
@@ -2174,8 +2720,12 @@ impl Simulator {
                         }
                         match bin.kind {
                             crate::ast::decl::CoverBinKind::Bins if !excluded => {
-                                bin_increments
-                                    .extend(self.cg_value_bin_keys(bin, &base_key, vi, &ctor));
+                                if let Some(bins) = array {
+                                    bin_increments.extend(bins.into_iter().filter_map(|b| b.key));
+                                } else {
+                                    bin_increments
+                                        .extend(self.cg_value_bin_keys(bin, &base_key, vi, &ctor));
+                                }
                             }
                             crate::ast::decl::CoverBinKind::Illegal => illegal_hits.push(base_key),
                             _ => {}
@@ -2218,7 +2768,6 @@ impl Simulator {
                     // to its coverpoint's expression in this covergroup and
                     // eval, so the tuple captures the actual sampled values.
                     let mut tuple = Vec::new();
-                    let mut implicit_points: Vec<(String, Value)> = Vec::new();
                     for id in &cr.items {
                         let mut val = None;
                         for it in &def.items {
@@ -2230,43 +2779,12 @@ impl Simulator {
                                 }
                             }
                         }
-                        // §19.6: a crossed VARIABLE with no coverpoint of its
-                        // own gets an implicit coverpoint over it. It used to
-                        // be recorded as a constant 0. A dotted item is a
-                        // hierarchical reference (XEZIM_RELAX_CROSS_HIER_ITEM).
+                        // §19.6: a crossed variable with no coverpoint of its
+                        // own is an implicit coverpoint, sampled for the whole
+                        // covergroup (`cg_sample_implicit_points`), not here.
                         let val = match val {
                             Some(v) => v,
-                            None => {
-                                let e = Expression::new(
-                                    ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
-                                        root: None,
-                                        // An escaped name (`\a.b`) keeps its dot
-                                        // unless the switch made it a path.
-                                        path: (if sv_parser::RELAX_CROSS_HIER_ITEM.get() {
-                                            id.name.split('.').collect::<Vec<_>>()
-                                        } else {
-                                            vec![id.name.as_str()]
-                                        })
-                                        .into_iter()
-                                        .map(|n| crate::ast::expr::HierPathSegment {
-                                            name: crate::ast::Identifier {
-                                                name: n.to_string(),
-                                                span: id.span,
-                                            },
-                                            selects: Vec::new(),
-                                        })
-                                        .collect(),
-                                        span: id.span,
-                                        cached_signal_id: crate::ast::cache::SignalCache::new(None),
-                                        cached_resolved_name: crate::ast::cache::NameCache::new(),
-                                        bound: crate::ast::binding::Bound::UNSET,
-                                    }),
-                                    id.span,
-                                );
-                                let v = self.eval_expr(&e);
-                                implicit_points.push((id.name.clone(), v.clone()));
-                                v
-                            }
+                            None => self.eval_expr(&Self::cg_implicit_point_expr(id)),
                         };
                         tuple.push(val);
                     }
@@ -2290,7 +2808,7 @@ impl Simulator {
                             let insts = [inst];
                             let scope = Self::cg_bin_scope(inst);
                             let ctor: &[(String, Value)] = &scope;
-                            let axes: Vec<CpShape> = cr
+                            let axes: Vec<CrossAxis> = cr
                                 .items
                                 .iter()
                                 .zip(&tuple)
@@ -2358,14 +2876,6 @@ impl Simulator {
                         for k in bin_increments {
                             *inst.cross_bin_hits.entry(k).or_insert(0) += 1;
                         }
-                        for (name, v) in implicit_points {
-                            *inst
-                                .point_hits
-                                .entry(name)
-                                .or_default()
-                                .entry(v)
-                                .or_insert(0) += 1;
-                        }
                     }
                 }
                 _ => {}
@@ -2388,6 +2898,8 @@ impl Simulator {
     pub(super) fn cg_value_text(val: &Value) -> String {
         if val.has_xz() {
             format!("{}'b{}", val.width, val.to_bin_string())
+        } else if val.is_real {
+            val.to_f64().to_string()
         } else if val.is_signed {
             val.to_i64().unwrap_or(0).to_string()
         } else {

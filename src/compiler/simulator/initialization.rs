@@ -109,6 +109,44 @@ impl Simulator {
         let mut classes: Vec<String> = module.classes.keys().cloned().collect();
         classes.sort();
         for cn in classes {
+            let mut chain: Vec<String> = Vec::new();
+            let mut cur = Some(cn.as_str());
+            let mut has_params = false;
+            while let Some(c) = cur {
+                if chain.len() >= 64 {
+                    break;
+                }
+                let Some(cdef) = module.classes.get(c) else {
+                    break;
+                };
+                if !cdef.param_defaults.is_empty() {
+                    has_params = true;
+                }
+                chain.push(c.to_string());
+                cur = cdef.extends.as_deref();
+            }
+            let mut class_params: HashMap<String, Value> = HashMap::default();
+            if has_params {
+                for cname in chain.iter().rev() {
+                    let Some(cdef) = module.classes.get(cname) else {
+                        continue;
+                    };
+                    for (pn, pdefault) in &cdef.param_defaults {
+                        if let Some(init) = pdefault {
+                            let env = super::elaborate::ParamEnv::Overlay {
+                                base: &module.parameters,
+                                top: &class_params,
+                            };
+                            if let Some(v) = super::elaborate::const_eval_i64_with_params_env(
+                                init,
+                                Some(&env),
+                            ) {
+                                class_params.insert(pn.clone(), Value::from_u64(v as u64, 32));
+                            }
+                        }
+                    }
+                }
+            }
             let Some(cd) = module.classes.get(&cn) else {
                 continue;
             };
@@ -118,6 +156,10 @@ impl Simulator {
                 .map(|(n, dt)| (n.clone(), dt.clone()))
                 .collect();
             targets.sort_by(|a, b| a.0.cmp(&b.0));
+            let env = (!class_params.is_empty()).then(|| super::elaborate::ParamEnv::Overlay {
+                base: &module.parameters,
+                top: &class_params,
+            });
             for (name, dt) in targets {
                 match &dt {
                     DataType::Enum(et) => {
@@ -127,12 +169,17 @@ impl Simulator {
                         let base_width = et
                             .base_type
                             .as_ref()
-                            .map(|bt| {
-                                resolve_type_width(
+                            .map(|bt| match &env {
+                                Some(env) => super::elaborate::resolve_type_width_env(
+                                    bt,
+                                    Some(env),
+                                    Some(&module.typedefs),
+                                ),
+                                None => resolve_type_width(
                                     bt,
                                     Some(&module.parameters),
                                     Some(&module.typedefs),
-                                )
+                                ),
                             })
                             .unwrap_or(32)
                             .max(1);
@@ -142,9 +189,20 @@ impl Simulator {
                         let mut members: Vec<(String, u64)> = Vec::new();
                         for m in &et.members {
                             let val = match &m.init {
-                                Some(init) => {
-                                    Self::const_expr_u64(init, &module.parameters).unwrap_or(next)
-                                }
+                                Some(init) => match &env {
+                                    Some(env) => {
+                                        super::elaborate::const_eval_i64_with_params_env(
+                                            init,
+                                            Some(env),
+                                        )
+                                        .map(|v| v as u64)
+                                        .or_else(|| Self::const_expr_u64(init, &module.parameters))
+                                        .unwrap_or(next)
+                                    }
+                                    None => {
+                                        Self::const_expr_u64(init, &module.parameters).unwrap_or(next)
+                                    }
+                                },
                                 None => next,
                             };
                             next = val.wrapping_add(1);
@@ -154,11 +212,18 @@ impl Simulator {
                         module.enum_members.insert(name, members);
                     }
                     _ => {
-                        let w = resolve_type_width(
-                            &dt,
-                            Some(&module.parameters),
-                            Some(&module.typedefs),
-                        )
+                        let w = match &env {
+                            Some(env) => super::elaborate::resolve_type_width_env(
+                                &dt,
+                                Some(env),
+                                Some(&module.typedefs),
+                            ),
+                            None => resolve_type_width(
+                                &dt,
+                                Some(&module.parameters),
+                                Some(&module.typedefs),
+                            ),
+                        }
                         .max(1);
                         module.typedefs.insert_if_absent(name.clone(), w);
                         module.typedef_types.entry(name).or_insert(dt);
@@ -820,23 +885,24 @@ impl Simulator {
         match &e.kind {
             ExprKind::Number(NumberLiteral::Integer {
                 size,
+                signed,
                 base,
                 value,
                 cached_val,
                 ..
             }) => {
-                let w = size.unwrap_or(32);
-                if let Some((vb, xz, cw)) = cached_val.get() {
-                    if cw == w {
-                        return Value::from_inline(vb, xz, w).to_u64();
-                    }
-                }
                 let r = match base {
                     NumberBase::Binary => 2,
                     NumberBase::Octal => 8,
                     NumberBase::Hex => 16,
                     NumberBase::Decimal => 10,
                 };
+                let w = size.unwrap_or_else(|| Value::unsized_integer_width(value, r, *signed));
+                if let Some((vb, xz, cw)) = cached_val.get() {
+                    if cw == w {
+                        return Value::from_inline(vb, xz, w).to_u64();
+                    }
+                }
                 Value::from_literal_text(value, r, w).to_u64()
             }
             ExprKind::Paren(inner) => Self::const_expr_u64(inner, params),
@@ -1000,13 +1066,25 @@ impl Simulator {
         let mut best_scopes: HashMap<Vec<String>, Option<String>> = HashMap::default();
         for ca in &module.continuous_assigns {
             let mut leaves = HashSet::default();
-            let mut reads = HashSet::default();
-            let mut writes = HashSet::default();
-            Self::collect_expr_reads(&ca.rhs, module, &mut reads);
-            collect_lhs_leaves(&ca.lhs, &mut writes);
-            for name in reads.iter().chain(writes.iter()) {
-                if !name.contains('.') && !name.contains('[') {
-                    leaves.insert(name.clone());
+            match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, rhs, .. } => {
+                    if !lhs.contains('.') && !lhs.contains('[') {
+                        leaves.insert(lhs.to_string());
+                    }
+                    if !rhs.contains('.') && !rhs.contains('[') {
+                        leaves.insert(rhs.to_string());
+                    }
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    let mut reads = HashSet::default();
+                    let mut writes = HashSet::default();
+                    Self::collect_expr_reads(&f.rhs, module, &mut reads);
+                    collect_lhs_leaves(&f.lhs, &mut writes);
+                    for name in reads.iter().chain(writes.iter()) {
+                        if !name.contains('.') && !name.contains('[') {
+                            leaves.insert(name.clone());
+                        }
+                    }
                 }
             }
             // Only a bare (unscoped) leaf can need an implicit net; a
@@ -1024,10 +1102,22 @@ impl Simulator {
                 (Some(leaf), None) => Some(leaf.as_str()),
                 _ => None,
             };
-            let lhs_raw = ident_raw(&ca.lhs);
-            let rhs_raw = ident_raw(&ca.rhs);
-            let lhs_leaf = ident_leaf(&ca.lhs);
-            let rhs_leaf = ident_leaf(&ca.rhs);
+            let (lhs_raw, rhs_raw, lhs_leaf, rhs_leaf) = match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                    lhs, rhs, ..
+                } => (
+                    Some(lhs.to_string()),
+                    Some(rhs.to_string()),
+                    (!lhs.contains('.')).then(|| lhs.to_string()),
+                    (!rhs.contains('.')).then(|| rhs.to_string()),
+                ),
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => (
+                    ident_raw(&f.lhs),
+                    ident_raw(&f.rhs),
+                    ident_leaf(&f.lhs),
+                    ident_leaf(&f.rhs),
+                ),
+            };
 
             let scope = if lhs_leaf.is_none() && rhs_leaf.is_some() {
                 lhs_raw.as_deref().and_then(|raw| parent_n(raw, 1))
@@ -1089,7 +1179,7 @@ impl Simulator {
                     is_real: false,
                     is_const: false,
                     direction: None,
-                    value: Value::new(1),
+                    value: Value::new(1).into(),
                     type_name: None,
                 },
             );
@@ -1187,6 +1277,71 @@ impl Simulator {
                 }
             }
         }
+        // The packed-struct vector a member term names, and the member's bit
+        // offset and width in it: `a.clk` with `a` a packed struct (directly,
+        // or under the block's instance scope), or a nested member path.
+        // None for anything else, a name that is a signal of its own included.
+        fn packed_member(
+            module: &ElaboratedModule,
+            e: &Expression,
+            scope: &str,
+        ) -> Option<(String, i64, u32)> {
+            let mut e = e;
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            let ExprKind::Ident(h) = &e.kind else {
+                return None;
+            };
+            if h.path.len() < 2 || h.path.iter().any(|s| !s.selects.is_empty()) {
+                return None;
+            }
+            let full = h
+                .path
+                .iter()
+                .map(|s| s.name.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            let mut spellings: Vec<String> = if scope.is_empty() || h.root.is_some() {
+                vec![full]
+            } else {
+                vec![format!("{}.{}", scope, full), full]
+            };
+            // §23.6: `top.a.clk` names the top module's `a`, stored as `a`.
+            if let Some(rest) = spellings
+                .last()
+                .and_then(|f| f.strip_prefix(module.name.as_str()))
+                .and_then(|r| r.strip_prefix('.'))
+            {
+                spellings.push(rest.to_string());
+            }
+            for name in &spellings {
+                // A nearer standalone signal shadows a packed member of the same
+                // spelling in an outer scope. Its event already has its own signal.
+                if module.signals.contains_key(name.as_str()) {
+                    return None;
+                }
+                let mut cut = name.len();
+                while let Some(pos) = name[..cut].rfind('.') {
+                    let (base, field) = (&name[..pos], &name[pos + 1..]);
+                    if module.signals.contains_key(base) {
+                        // A signal that is no packed structure with this
+                        // member leaves the next spelling to try.
+                        if let Some((_, off, w)) = module
+                            .packed_struct_fields
+                            .get(base)
+                            .and_then(|fields| fields.iter().find(|(m, _, _)| m == field))
+                            .filter(|(_, _, w)| *w > 0)
+                        {
+                            return Some((base.to_string(), *off as i64, *w));
+                        }
+                        break;
+                    }
+                    cut = pos;
+                }
+            }
+            None
+        }
         let mk_ident = |name: &str, span: crate::ast::Span| -> Expression {
             Expression::new(
                 ExprKind::Ident(HierarchicalIdentifier {
@@ -1212,7 +1367,7 @@ impl Simulator {
         let mut repl_cache: HashMap<String, Vec<(i64, i64)>> = HashMap::default();
         let mut writer_index: Option<edgesel_writers::WriterIndex> = None;
         let mut new_assigns: Vec<super::elaborate::ContinuousAssignment> = Vec::new();
-        let mut new_signals: Vec<String> = Vec::new();
+        let mut new_signals: Vec<(String, u32)> = Vec::new();
         let dbg = std::env::var_os("XEZIM_DUMP_EDGE_SENS").is_some();
         // #7 keeps child always blocks PENDING (un-rewritten) until
         // classification — but the select-on-port shape this pass fixes is
@@ -1240,6 +1395,16 @@ impl Simulator {
             }
             deferred.push(DeferredAlways::Eager(Self::materialize_pending_always(p)));
         }
+        // A design may declare a signal with the internal alias spelling.
+        // Allocate a distinct name for every newly watched packed range.
+        let mut next_edge_alias = 0usize;
+        let mut allocate_edge_alias = || loop {
+            let name = format!("__xz_edgesel{next_edge_alias}");
+            next_edge_alias += 1;
+            if !module.signals.contains_key(name.as_str()) {
+                break name;
+            }
+        };
         let params = &module.parameters;
         let headers = always
             .iter_mut()
@@ -1261,33 +1426,100 @@ impl Simulator {
                 }
             }));
         for (stmt, scope, mut patched) in headers {
-            let StatementKind::TimingControl {
-                control: TimingControl::Event(EventControl::EventExpr(exprs)),
-                ..
-            } = &mut stmt.kind
-            else {
-                if dbg {
-                    eprintln!(
-                        "[EDGESEL] block scope='{}' not a TimingControl/EventExpr: {:?}",
-                        scope,
-                        std::mem::discriminant(&stmt.kind)
-                    );
+            let discriminant = std::mem::discriminant(&stmt.kind);
+            // `always begin @(...); ... end` starts with its event control
+            // too (`extract_sensitivity`); only the member rewrite below
+            // applies to that shape.
+            let (exprs, wrapped) = match &mut stmt.kind {
+                StatementKind::TimingControl {
+                    control: TimingControl::Event(EventControl::EventExpr(exprs)),
+                    ..
+                } => (exprs, false),
+                StatementKind::SeqBlock { stmts, .. } => {
+                    match stmts.first_mut().map(|s| &mut s.kind) {
+                        Some(StatementKind::TimingControl {
+                            control: TimingControl::Event(EventControl::EventExpr(exprs)),
+                            ..
+                        }) => (exprs, true),
+                        _ => continue,
+                    }
                 }
-                continue;
+                _ => {
+                    if dbg {
+                        eprintln!(
+                            "[EDGESEL] block scope='{}' not a TimingControl/EventExpr: {:?}",
+                            scope, discriminant
+                        );
+                    }
+                    continue;
+                }
             };
             for (term, ee) in exprs.iter_mut().enumerate() {
                 // Port substitution leaves `@(dq[3])` as a select of the
                 // connection (`bus[15:8][3]`); spell such a term as the net
                 // bit it reads first (see `event_bits`).
-                if let Some(f) =
-                    event_bits::fold_event_term(module, &ee.expr, ee.edge.is_some(), &scope)
+                if !wrapped
+                    && let Some(f) =
+                        event_bits::fold_event_term(module, &ee.expr, ee.edge.is_some(), &scope)
                 {
                     ee.expr = f;
                     if let Some(p) = patched.as_mut() {
                         p.push(term);
                     }
                 }
-                if !matches!(ee.edge, Some(Edge::Posedge) | Some(Edge::Negedge)) {
+                // §7.2.1, §9.4.2: a term on a member of a packed struct
+                // (`@(posedge a.clk)`, also what `.clk(a.clk)` substitutes into
+                // a child's `@(posedge clk)`) is an event on that member: an
+                // edge on its LSB, a change of its bits. The struct is one
+                // vector, so the base-name fallback watched the vector's LSB,
+                // another member, and woke on every member's change. Watch an
+                // alias net driven by the member's bits instead.
+                if let Some((vector, off, width)) = packed_member(module, &ee.expr, &scope) {
+                    let span = ee.expr.span;
+                    let canon = format!("{}|member {}+{}", vector, off, width);
+                    let alias = aliases.entry(canon).or_insert_with(|| {
+                        let lit = |v: i64| {
+                            Box::new(Expression::new(
+                                ExprKind::Number(NumberLiteral::Integer {
+                                    size: None,
+                                    signed: false,
+                                    base: NumberBase::Decimal,
+                                    value: v.to_string(),
+                                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                                }),
+                                span,
+                            ))
+                        };
+                        let rhs = Expression::new(
+                            ExprKind::RangeSelect {
+                                expr: Box::new(mk_ident(&vector, span)),
+                                kind: RangeKind::Constant,
+                                left: lit(off + width as i64 - 1),
+                                right: lit(off),
+                            },
+                            span,
+                        );
+                        let alias = allocate_edge_alias();
+                        new_signals.push((alias.clone(), width));
+                        new_assigns.push(super::elaborate::ContinuousAssignment::plain(
+                            mk_ident(&alias, span),
+                            rhs,
+                        ));
+                        alias
+                    });
+                    if dbg {
+                        eprintln!(
+                            "[EDGESEL] scope='{}' member {}[{}+:{}] -> {}",
+                            scope, vector, off, width, alias
+                        );
+                    }
+                    ee.expr = mk_ident(alias, span);
+                    if let Some(p) = patched.as_mut() {
+                        p.push(term);
+                    }
+                    continue;
+                }
+                if wrapped || !matches!(ee.edge, Some(Edge::Posedge) | Some(Edge::Negedge)) {
                     continue;
                 }
                 let mut idxs: Vec<i64> = Vec::new();
@@ -1420,19 +1652,12 @@ impl Simulator {
                     );
                 }
                 let alias = aliases.entry(canon).or_insert_with(|| {
-                    let alias = format!("__xz_edgesel{}", new_signals.len());
-                    new_signals.push(alias.clone());
-                    new_assigns.push(super::elaborate::ContinuousAssignment {
-                        gate_delay_fall: None,
-                        delay_select: None,
-                        origin: None,
-                        lhs: mk_ident(&alias, span),
+                    let alias = allocate_edge_alias();
+                    new_signals.push((alias.clone(), 1));
+                    new_assigns.push(super::elaborate::ContinuousAssignment::plain(
+                        mk_ident(&alias, span),
                         rhs,
-                        delay: 0,
-                        rhs_parent_scoped: false,
-                        delay_fall: None,
-                        delay_off: None,
-                    });
+                    ));
                     alias
                 });
                 if dbg {
@@ -1447,17 +1672,17 @@ impl Simulator {
                 }
             }
         }
-        for name in new_signals {
+        for (name, width) in new_signals {
             module.signals.insert(
                 name.clone(),
                 Signal {
                     name: name.into(),
-                    width: 1,
+                    width,
                     is_signed: false,
                     is_real: false,
                     is_const: false,
                     direction: None,
-                    value: Value::new(1),
+                    value: Value::new(width).into(),
                     type_name: None,
                 },
             );
@@ -1602,7 +1827,9 @@ impl Simulator {
         let none: Vec<usize> = Vec::new();
         for &i in index.cont.get(vleaf).unwrap_or(&none) {
             let ca = &module.continuous_assigns[i];
-            classify(&ca.lhs, Some(&ca.rhs));
+            let lhs = ca.lhs_expr();
+            let rhs = ca.rhs_expr();
+            classify(&lhs, Some(&rhs));
         }
         for &i in index.pend.get(vleaf).unwrap_or(&none) {
             let p = &module.pending_cont_assign[i];
@@ -1734,7 +1961,19 @@ impl Simulator {
         }
     }
 
-    pub fn new(mut module: ElaboratedModule, max_time: u64) -> Self {
+    pub fn new(module: ElaboratedModule, max_time: u64) -> Self {
+        Self::new_for_sdf(module, max_time, false)
+    }
+
+    pub(crate) fn new_for_sdf(mut module: ElaboratedModule, max_time: u64, cli_sdf: bool) -> Self {
+        // §32.4.4: wire delay belongs to the receiver terminal, which
+        // must keep its own id even when an identity port connects it.
+        let preserve_sdf_wiring = cli_sdf
+            || module
+                .source_texts
+                .iter()
+                .any(|s| s.contains("$sdf_annotate"));
+
         let _oom_scope = xezim_core::oom_trace::scope("construct simulator", "", &module.name, "");
         let phase_total = std::time::Instant::now();
         let checkpoint_requested =
@@ -1777,7 +2016,7 @@ impl Simulator {
         // c910-scale designs (585K signals × 2 stores × name + Value
         // duplication).
         let signals = SignalMap::new();
-        let widths: HashMap<String, u32> = HashMap::default();
+        let widths = SignalWidths::default();
         let signed_signals: HashSet<String> = HashSet::default();
         let real_signals: HashSet<String> = HashSet::default();
 
@@ -1857,6 +2096,15 @@ impl Simulator {
                 .packed_signal_elem_widths
                 .retain(|n, _| !assoc.contains_key(n));
         }
+        // §6.21, §27.6: eagerly elaborated processes can also belong to a
+        // generate scope. Give them the same qualified local storage as
+        // pending instance processes before any lexical-collision pass.
+        for block in &mut module.initial_blocks {
+            Self::rename_instance_locals(&mut block.stmt, &block.scope);
+        }
+        for block in &mut module.always_blocks {
+            Self::rename_instance_locals(&mut block.stmt, &block.scope);
+        }
         // Lazy always blocks (see `LazyAlways`) everywhere except where a
         // pass reads every always-block body before classification: code
         // coverage instruments them, and opt-in signal placement walks them.
@@ -1872,7 +2120,7 @@ impl Simulator {
         // class-local aliases. A generic `typedef C#(N) own_type` is not a
         // reference to C's DEFAULT specialization; resolve it only when its
         // declaring class has concrete parameter bindings.
-        let generic_alias_spans: HashSet<(&str, usize, usize)> = module
+        let generic_alias_spans: HashSet<(&str, u32, u32)> = module
             .classes
             .values()
             .filter(|cd| !cd.param_order.is_empty() || !cd.type_param_names.is_empty())
@@ -1938,6 +2186,7 @@ impl Simulator {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
             let module_claims = |nm: &str| {
                 module.signals.contains_key(nm)
+                    || module.parameters.contains_key(nm)
                     || module.arrays.contains_key(nm)
                     || module.dynamic_arrays.contains(nm)
                     || module.associative_arrays.contains_key(nm)
@@ -1965,18 +2214,42 @@ impl Simulator {
                 let pkgs: std::collections::HashSet<String> =
                     module.packages.iter().cloned().collect();
                 let flat = |items: &[Statement]| -> Vec<Statement> {
-                    items
-                        .iter()
-                        .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
-                        .collect()
+                    crate::ast::cache::without_scope_caches(|| {
+                        items
+                            .iter()
+                            .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
+                            .collect()
+                    })
                 };
-                for td in module.tasks.values_mut() {
-                    td.items = flat(&td.items).into();
+                let mut flat_cache: HashMap<usize, crate::ast::shared_vec::SharedVec<Statement>> =
+                    HashMap::default();
+                for (key, td) in module.tasks.iter_mut() {
+                    if module.deferred_task_bodies.contains_key(key) {
+                        continue;
+                    }
+                    let ptr = std::sync::Arc::as_ptr(td.items.as_arc()) as usize;
+                    td.items = flat_cache
+                        .entry(ptr)
+                        .or_insert_with(|| flat(&td.items).into())
+                        .clone();
                 }
                 let fnames: Vec<String> = module.functions.keys().cloned().collect();
                 for n in fnames {
+                    if module.deferred_function_bodies.contains_key(&n) {
+                        continue;
+                    }
+                    let Some(ptr) = module
+                        .functions
+                        .get(&n)
+                        .map(|fd| std::sync::Arc::as_ptr(fd.items.as_arc()) as usize)
+                    else {
+                        continue;
+                    };
                     if let Some(mut fd) = module.functions.remove(&n) {
-                        fd.items = flat(&fd.items).into();
+                        fd.items = flat_cache
+                            .entry(ptr)
+                            .or_insert_with(|| flat(&fd.items).into())
+                            .clone();
                         module.functions.insert(n, fd);
                     }
                 }
@@ -2049,101 +2322,166 @@ impl Simulator {
                     );
                 }
                 drop(bodies);
-                let wrap = |items: &[Statement], span| Statement {
-                    kind: StatementKind::SeqBlock {
-                        name: None,
-                        stmts: items.to_vec(),
-                    },
-                    span,
+                fn body_has_typeref_decl(items: &[Statement]) -> bool {
+                    items.iter().any(|st| match &st.kind {
+                        StatementKind::VarDecl { data_type, .. } => {
+                            matches!(data_type, DataType::TypeReference { .. })
+                        }
+                        StatementKind::SeqBlock { stmts, .. }
+                        | StatementKind::ParBlock { stmts, .. } => body_has_typeref_decl(stmts),
+                        StatementKind::If {
+                            then_stmt,
+                            else_stmt,
+                            ..
+                        } => {
+                            body_has_typeref_decl(std::slice::from_ref(then_stmt.as_ref()))
+                                || else_stmt
+                                    .as_deref()
+                                    .is_some_and(|e| body_has_typeref_decl(std::slice::from_ref(e)))
+                        }
+                        StatementKind::Case { items, .. } => items
+                            .iter()
+                            .any(|it| body_has_typeref_decl(std::slice::from_ref(&it.stmt))),
+                        StatementKind::For { body, .. }
+                        | StatementKind::While { body, .. }
+                        | StatementKind::DoWhile { body, .. }
+                        | StatementKind::Repeat { body, .. }
+                        | StatementKind::Forever { body }
+                        | StatementKind::Foreach { body, .. }
+                        | StatementKind::TimingControl { stmt: body, .. }
+                        | StatementKind::Wait { stmt: body, .. } => {
+                            body_has_typeref_decl(std::slice::from_ref(body.as_ref()))
+                        }
+                        _ => false,
+                    })
+                }
+                let wrap = |items: &[Statement], span| {
+                    crate::ast::cache::without_scope_caches(|| Statement {
+                        kind: StatementKind::SeqBlock {
+                            name: None,
+                            stmts: items.to_vec().into(),
+                        },
+                        span,
+                    })
                 };
                 // §6.21: the variables of a static task or function keep
                 // their values between calls.
                 // (A class method, here when defined out of its class, is
                 // automatic, §8.6.)
-                for td in module.tasks.values_mut() {
-                    if td.lifetime != Some(crate::ast::types::Lifetime::Automatic)
-                        && td.name.scopes.is_empty()
-                    {
-                        Self::mark_static_locals(&mut td.items);
+                let mut static_mark_cache: HashMap<usize, (bool, bool)> = HashMap::default();
+                let mut needs_static_mark =
+                    |items: &crate::ast::shared_vec::SharedVec<Statement>,
+                     dctx: Option<&std::rc::Rc<super::elaborate::CallableRewriteCtx>>|
+                     -> bool {
+                        let ptr = std::sync::Arc::as_ptr(items.as_arc()) as usize;
+                        let (mark, has_typeref) =
+                            *static_mark_cache.entry(ptr).or_insert_with(|| {
+                                (
+                                    Self::static_locals_to_mark(items),
+                                    body_has_typeref_decl(items),
+                                )
+                            });
+                        mark || (has_typeref && dctx.is_some_and(|c| !c.ctx.type_binds.is_empty()))
+                    };
+                let tkeys: Vec<String> = module
+                    .tasks
+                    .iter()
+                    .filter(|(k, td)| {
+                        td.lifetime != Some(crate::ast::types::Lifetime::Automatic)
+                            && td.name.scopes.is_empty()
+                            && needs_static_mark(&td.items, module.deferred_task_bodies.get(*k))
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in tkeys {
+                    Self::materialize_task_fields(&mut module.tasks, &mut module.deferred_task_bodies, &module.packages, &key);
+                    if let Some(td) = module.tasks.get_mut(&key) {
+                        crate::ast::cache::without_scope_caches(|| {
+                            Self::mark_static_locals(&mut td.items)
+                        });
                     }
                 }
                 let fkeys: Vec<String> = module
                     .functions
                     .iter()
-                    .filter(|(_, fd)| {
+                    .filter(|(k, fd)| {
                         fd.lifetime != Some(crate::ast::types::Lifetime::Automatic)
                             && fd.name.scopes.is_empty()
-                            && Self::static_locals_to_mark(&fd.items)
+                            && needs_static_mark(&fd.items, module.deferred_function_bodies.get(*k))
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
                 for key in fkeys {
+                    Self::materialize_fn_fields(&mut module.functions, &mut module.deferred_function_bodies, &module.packages, &key);
                     if let Some(fd) = module.functions.get(&key) {
                         let mut fd = fd.clone();
-                        Self::mark_static_locals(&mut fd.items);
+                        crate::ast::cache::without_scope_caches(|| {
+                            Self::mark_static_locals(&mut fd.items)
+                        });
                         module.functions.insert(key, fd);
                     }
                 }
-                let mut tdone = Vec::new();
-                for (key, td) in module.tasks.iter() {
-                    if !td
-                        .items
-                        .iter()
-                        .any(|s| Self::shadow_rename_possible(s, &claims))
-                    {
-                        continue;
-                    }
-                    let mut st = wrap(&td.items, td.span);
-                    if Self::rename_nested_shadowed(
-                        &mut st,
-                        &claims,
-                        &mut Vec::new(),
-                        &mut n,
-                        "b",
-                        1,
-                        key,
-                        &mut Vec::new(),
-                    ) {
-                        tdone.push((key.clone(), st));
-                    }
-                }
-                let mut fdone = Vec::new();
-                for (key, fd) in module.functions.iter() {
-                    if !fd
-                        .items
-                        .iter()
-                        .any(|s| Self::shadow_rename_possible(s, &claims))
-                    {
-                        continue;
-                    }
-                    let mut st = wrap(&fd.items, fd.span);
-                    if Self::rename_nested_shadowed(
-                        &mut st,
-                        &claims,
-                        &mut Vec::new(),
-                        &mut n,
-                        "b",
-                        1,
-                        key,
-                        &mut Vec::new(),
-                    ) {
-                        fdone.push((key.clone(), st));
+                let mut shadow_cache: HashMap<usize, bool> = HashMap::default();
+                let mut needs_shadow = |items: &crate::ast::shared_vec::SharedVec<Statement>| -> bool {
+                    let ptr = std::sync::Arc::as_ptr(items.as_arc()) as usize;
+                    *shadow_cache.entry(ptr).or_insert_with(|| {
+                        items.iter().any(|s| Self::shadow_rename_possible(s, &claims))
+                    })
+                };
+                let t_shadow_keys: Vec<String> = module
+                    .tasks
+                    .iter()
+                    .filter(|(_, td)| needs_shadow(&td.items))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in t_shadow_keys {
+                    Self::materialize_task_fields(&mut module.tasks, &mut module.deferred_task_bodies, &module.packages, &key);
+                    if let Some(td) = module.tasks.get_mut(&key) {
+                        let mut st = wrap(&td.items, td.span);
+                        let changed = crate::ast::cache::without_scope_caches(|| {
+                            Self::rename_nested_shadowed(
+                                &mut st,
+                                &claims,
+                                &mut Vec::new(),
+                                &mut n,
+                                "b",
+                                1,
+                                &key,
+                                &mut Vec::new(),
+                            )
+                        });
+                        if changed && let StatementKind::SeqBlock { stmts, .. } = st.kind {
+                            td.items = stmts.into();
+                        }
                     }
                 }
-                for (key, st) in tdone {
-                    if let (Some(td), StatementKind::SeqBlock { stmts, .. }) =
-                        (module.tasks.get_mut(&key), st.kind)
-                    {
-                        td.items = stmts.into();
-                    }
-                }
-                for (key, st) in fdone {
-                    if let (Some(fd), StatementKind::SeqBlock { stmts, .. }) =
-                        (module.functions.get(&key), st.kind)
-                    {
-                        let mut fd = fd.clone();
-                        fd.items = stmts.into();
-                        module.functions.insert(key, fd);
+                let f_shadow_keys: Vec<String> = module
+                    .functions
+                    .iter()
+                    .filter(|(_, fd)| needs_shadow(&fd.items))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in f_shadow_keys {
+                    Self::materialize_fn_fields(&mut module.functions, &mut module.deferred_function_bodies, &module.packages, &key);
+                    if let Some(fd) = module.functions.get(&key) {
+                        let mut st = wrap(&fd.items, fd.span);
+                        let changed = crate::ast::cache::without_scope_caches(|| {
+                            Self::rename_nested_shadowed(
+                                &mut st,
+                                &claims,
+                                &mut Vec::new(),
+                                &mut n,
+                                "b",
+                                1,
+                                &key,
+                                &mut Vec::new(),
+                            )
+                        });
+                        if changed && let StatementKind::SeqBlock { stmts, .. } = st.kind {
+                            let mut fd = fd.clone();
+                            fd.items = stmts.into();
+                            module.functions.insert(key, fd);
+                        }
                     }
                 }
             }
@@ -2423,22 +2761,15 @@ impl Simulator {
                         is_real: false,
                         is_const: false,
                         direction: None,
-                        value: Value::new(1),
+                        value: Value::new(1).into(),
                         type_name: None,
                     });
                 module
                     .continuous_assigns
-                    .push(super::elaborate::ContinuousAssignment {
-                        gate_delay_fall: None,
-                        delay_select: None,
-                        origin: None,
-                        lhs: mk_ident(&nm, rhs.span),
+                    .push(super::elaborate::ContinuousAssignment::plain(
+                        mk_ident(&nm, rhs.span),
                         rhs,
-                        delay: 0,
-                        rhs_parent_scoped: false,
-                        delay_fall: None,
-                        delay_off: None,
-                    });
+                    ));
             }
         }
         // The passes over always-block headers are done: keep only the
@@ -2491,7 +2822,7 @@ impl Simulator {
         for n in &vif_vars {
             if let Some(sig) = module.signals.get_mut(n) {
                 if sig.value.has_xz() {
-                    sig.value = Value::zero(sig.value.width.max(1));
+                    sig.value = Value::zero(sig.value.width().max(1)).into();
                 }
             }
         }
@@ -2531,13 +2862,13 @@ impl Simulator {
                         is_real: false,
                         is_const: false,
                         direction: None,
-                        value: Value::zero(32),
+                        value: Value::zero(32).into(),
                         type_name: None,
                     });
             // It is also what a paren-less `q.size` / `a.num` reads, and
             // those return `int` (§7.5.2, §7.9.1, §7.10.2.1): SIGNED.
             sig.is_signed = true;
-            sig.value.is_signed = true;
+            sig.value.set_signed(true);
         }
         let materialize_ms = phase_materialize.elapsed().as_secs_f64() * 1000.0;
         crate::rss_trace("sim::new materialize");
@@ -2672,6 +3003,7 @@ impl Simulator {
         let mut signal_widths_vec: Vec<u32> = Vec::with_capacity(n);
         let mut signal_signed_vec: Vec<bool> = Vec::with_capacity(n);
         let mut signal_real_vec: Vec<bool> = Vec::with_capacity(n);
+        let mut shortreal_signals = HashSet::default();
         let mut signal_type_names: HashMap<usize, String> = HashMap::default();
         let phase_static = std::time::Instant::now();
         // Drain `names` so each String moves into the Arc allocation
@@ -2703,12 +3035,26 @@ impl Simulator {
             }
             id_to_name.push(arc_name);
             if let Some(sig) = sig {
-                let mut val = sig.value.clone();
+                let mut val = sig.value.to_value();
                 if sig.is_signed {
                     val.is_signed = true;
                 }
                 if sig.is_real {
                     val.is_real = true;
+                    let declared = module.var_decl_types.get(name).or_else(|| {
+                        sig.type_name
+                            .as_ref()
+                            .and_then(|ty| module.typedef_types.get(ty.as_str()))
+                    });
+                    if sig.type_name.as_deref().map(String::as_str) == Some("shortreal")
+                        || declared.is_some_and(|dt| matches!(
+                            super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
+                            DataType::Real { kind: crate::ast::types::RealType::ShortReal, .. }
+                        ))
+                    {
+                        shortreal_signals.insert(id);
+                        val = Value::from_f64(val.to_f64() as f32 as f64);
+                    }
                 }
                 // XEZIM_INIT_ZERO=1: coerce all-X initial values to zero.
                 // Default (off) preserves Verilog 4-state semantics. Industry
@@ -2733,7 +3079,7 @@ impl Simulator {
                 signal_signed_vec.push(sig.is_signed);
                 signal_real_vec.push(sig.is_real);
                 if let Some(ref tn) = sig.type_name {
-                    signal_type_names.insert(id, tn.clone());
+                    signal_type_names.insert(id, tn.to_string());
                 }
             } else if let Some(val) = module.parameters.get(name) {
                 sim_dbg_eprintln!(
@@ -3011,7 +3357,7 @@ impl Simulator {
                 k.rsplit_once('[')
                     .is_some_and(|(b, _)| module.arrays.contains_key(b))
             })
-            .map(|(k, s)| (k.clone(), s.value.clone()))
+            .map(|(k, s)| (k.clone(), s.value.to_value()))
             .collect();
         let arrays_with_elab_values: HashSet<String> = array_elem_inits
             .iter()
@@ -3307,7 +3653,17 @@ impl Simulator {
                 }
                 let n = (hi - lo + 1).max(0) as usize;
                 for id in first_id..first_id + n {
-                    signal_table[id] = Value::all_z(signal_widths_vec[id]);
+                    signal_table[id] = match module.resolved_net_kinds.get(base.as_str()) {
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri0
+                            | super::elaborate::ResolvedNetKind::Supply0,
+                        ) => Value::zero(signal_widths_vec[id]),
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri1
+                            | super::elaborate::ResolvedNetKind::Supply1,
+                        ) => Value::ones(signal_widths_vec[id]),
+                        _ => Value::all_z(signal_widths_vec[id]),
+                    };
                 }
             }
         }
@@ -3547,7 +3903,17 @@ impl Simulator {
             let prefix = format!("{}[", base);
             for (name, &id) in signal_name_to_id.iter() {
                 if name.starts_with(prefix.as_str()) {
-                    signal_table[id] = Value::all_z(signal_widths_vec[id]);
+                    signal_table[id] = match module.resolved_net_kinds.get(base.as_str()) {
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri0
+                            | super::elaborate::ResolvedNetKind::Supply0,
+                        ) => Value::zero(signal_widths_vec[id]),
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri1
+                            | super::elaborate::ResolvedNetKind::Supply1,
+                        ) => Value::ones(signal_widths_vec[id]),
+                        _ => Value::all_z(signal_widths_vec[id]),
+                    };
                 }
             }
         }
@@ -3748,14 +4114,11 @@ impl Simulator {
         let phase_prev = std::time::Instant::now();
         let prev_val: Vec<u64> = vec![0u64; named_count];
         let mut prev_xz: Vec<u64> = vec![0u64; named_count];
-        let mut prev_wide: HashMap<usize, Value> = HashMap::default();
+        let prev_wide = HashMap::default();
         for id in 0..named_count {
             let w = signal_widths_vec[id];
             let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
             prev_xz[id] = mask;
-            if w > 64 {
-                prev_wide.insert(id, Value::new(w));
-            }
         }
         let prev_ms = phase_prev.elapsed().as_secs_f64() * 1000.0;
         crate::rss_trace("sim::new prev snapshot");
@@ -3785,8 +4148,12 @@ impl Simulator {
             .cloned()
             .collect();
         let mut instance_path_order: Vec<usize> = (0..module.instances.len()).collect();
-        instance_path_order
-            .sort_unstable_by(|&a, &b| module.instances[a].path.cmp(&module.instances[b].path));
+        instance_path_order.sort_unstable_by(|&a, &b| {
+            module.instances[a]
+                .path
+                .cmp(&module.instances[b].path)
+                .then(a.cmp(&b))
+        });
         // Sized up front: this ends up with one entry per DISTINCT leaf, and on
         // c906 nearly every one of the 1.56 M names has its own (array elements
         // carry `[idx]` in the leaf). Growing from empty rehashes the table a
@@ -3870,7 +4237,7 @@ impl Simulator {
         let cast_widths: HashMap<String, (u32, bool)> = {
             let mut m: HashMap<String, (u32, bool)> = HashMap::default();
             for (name, dt) in &module.typedef_types {
-                if super::elaborate::is_type_real(dt) {
+                if super::elaborate::is_type_real_resolved(dt, &module.typedef_types) {
                     continue;
                 }
                 let w = super::elaborate::resolve_type_width(
@@ -3901,6 +4268,45 @@ impl Simulator {
                     .map(|depth| (p.clone(), depth))
             })
             .collect();
+        let packed_named_signed_types = module.typedef_types.values().any(|dt| {
+            matches!(
+                dt,
+                DataType::IntegerAtom { .. }
+                    | DataType::IntegerVector { .. }
+                    | DataType::Enum(_)
+                    | DataType::Struct(_)
+            ) && super::elaborate::is_type_signed_resolved(dt, &module.typedef_types)
+        });
+        // §7.2, §7.4.1: the names of structure members that are packed
+        // arrays of a named signed type, in any structure type the design
+        // declares. A select of a member path consults the member's declared
+        // type only when its last name is one of these.
+        let packed_named_signed_members: HashSet<String> = {
+            let types = &module.typedef_types;
+            let mut names: HashSet<String> = HashSet::default();
+            let class_props = module
+                .classes
+                .values()
+                .flat_map(|cd| cd.property_types.values());
+            for dt in types
+                .values()
+                .chain(module.var_decl_types.values())
+                .chain(class_props)
+            {
+                let DataType::Struct(su) = super::elaborate::resolve_typedef_chain(dt, types)
+                else {
+                    continue;
+                };
+                for member in &su.members {
+                    if super::bytecode::signed_named_packed_elem_depth(&member.data_type, types)
+                        .is_some()
+                    {
+                        names.extend(member.declarators.iter().map(|d| d.name.name.clone()));
+                    }
+                }
+            }
+            names
+        };
         let packed_named_signed: HashMap<String, usize> = {
             let types = &module.typedef_types;
             let mut m: HashMap<String, usize> = HashMap::default();
@@ -3974,6 +4380,7 @@ impl Simulator {
             has_coll_rows: false,
             partial_forces: HashMap::default(),
             pending_release_ids: Vec::new(),
+            comb_writer_index: None,
             prop_raw_ty_cache: std::cell::RefCell::new(HashMap::default()),
             typedef_target_cache: std::cell::RefCell::new(HashMap::default()),
             collection_dim_cache: std::cell::RefCell::new(HashMap::default()),
@@ -3992,6 +4399,7 @@ impl Simulator {
             class_prop_struct_cache: std::cell::RefCell::new(HashMap::default()),
             class_packed_layout_cache: std::cell::RefCell::new(HashMap::default()),
             aggregate_type_work: Default::default(),
+            decl_param_rows: Default::default(),
             aggregate_type_generation: Default::default(),
             class_value_param_names: std::cell::RefCell::new(HashMap::default()),
             name_stats: Default::default(),
@@ -4008,7 +4416,8 @@ impl Simulator {
             forced_names: HashSet::default(),
             static_fn_ret: HashMap::default(),
             active_force_exprs: Vec::new(),
-            active_force_signal_epochs: vec![0; signal_table.len()],
+            unresolved_force_count: 0,
+            active_force_signal_epochs: Vec::new(),
             active_force_evals: 0,
             active_force_skips: 0,
             signal_has_xz: signal_has_xz_init,
@@ -4045,6 +4454,7 @@ impl Simulator {
             port_formal_two_state,
             collapse_settled: None,
             deferred_always,
+            shortreal_signals,
             signal_type_names,
             time: 0,
             output: Vec::new(),
@@ -4082,9 +4492,11 @@ impl Simulator {
             sva_owed: false,
             sva_abort_step: false,
             sva_post_nba_busy: false,
+            vpi_slot_maturing: false,
             clocking_snapshots: HashMap::default(),
             clocking_array_leaves: HashSet::default(),
             clocking_meta: HashMap::default(),
+            clocking_in_indexed_scope: false,
             clocking_output_pending: HashMap::default(),
             clocking_prev_clock: HashMap::default(),
             clocking_tick_cache: Vec::new(),
@@ -4150,6 +4562,7 @@ impl Simulator {
             deferred_proc_entries: Vec::new(),
             deferred_proc_seen: Vec::new(),
             deferred_proc_unres: false,
+            defer_changed: Vec::new(),
             t0_starts_remaining: 0,
             rand_scope_nd: HashMap::default(),
             rand_scope_nd_dyn: HashMap::default(),
@@ -4170,6 +4583,7 @@ impl Simulator {
             sdf_annotation: None,
             sdf_select: None,
             sdf_delays: Vec::new(),
+            preserve_sdf_wiring,
             delayed_updates: Vec::new(),
             delayed_slice_chains: false,
             delayed_nba: Vec::new(),
@@ -4194,7 +4608,12 @@ impl Simulator {
             nonstatic_scope_reported: HashSet::default(),
             dpi_bind_tried: HashSet::default(),
             uvm_dpi: Default::default(),
-            heap: vec![None], // index 0 is null
+            heap: {
+                // index 0 is null
+                let mut heap = super::object_heap::ObjectHeap::default();
+                heap.push(None);
+                heap
+            },
             class_gc_heap_len: 0,
             class_gc_survivors: Vec::new(),
             class_gc_scan_from: 0,
@@ -4207,10 +4626,13 @@ impl Simulator {
             class_gc_live_signals: 0,
             class_gc_released: 0,
             class_gc_runs: 0,
-            virtual_iface_bindings: HashMap::default(),
+            class_metadata_keys: Default::default(),
+            virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),
             vif_capable_statics: std::cell::OnceCell::new(),
+            vif_member_leaves: std::cell::OnceCell::new(),
+            scoped_unpacked_leaves: std::cell::OnceCell::new(),
             may_bind_static_vif: true,
             static_vif_array_names: HashSet::default(),
             recv_call_memo: Vec::new(),
@@ -4218,6 +4640,7 @@ impl Simulator {
             tb_cache: task_suspend::CycleMemo::default(),
             ts: task_suspend::TsState::default(),
             local_iface_aliases: Vec::new(),
+            prop_vif_bindings: HashMap::default(),
             viface_var_aliases: HashMap::default(),
             last_vif_return: None,
             item_alias: None,
@@ -4260,6 +4683,7 @@ impl Simulator {
             iface_path_parts: std::cell::OnceCell::new(),
             quiet_bits: Vec::new(),
             quiet_valid: false,
+            fast_quiet_obs: false,
             prof_quiet_stores: 0,
             prof_observed_stores: 0,
             #[cfg(feature = "jit")]
@@ -4305,6 +4729,7 @@ impl Simulator {
             mbx_patterns: HashMap::default(),
             mailbox_bound: HashMap::default(),
             mailbox_put_waiters: HashMap::default(),
+            mailbox_put_by_pid: HashMap::default(),
             rand_mode_disabled: HashMap::default(),
             constraint_mode_disabled: HashMap::default(),
             static_constraint_disabled: HashSet::default(),
@@ -4320,11 +4745,11 @@ impl Simulator {
             randomize_budget_deadline: None,
             randomize_budget_exhausted: false,
             rand_child_snapshots: Vec::new(),
-            randc_used: HashMap::default(),
-            randc_pending: HashMap::default(),
+            randc_used: Default::default(),
+            randc_pending: Default::default(),
             randc_wide: HashMap::default(),
             randc_wide_pending: HashMap::default(),
-            dist_decks: HashMap::default(),
+            dist_decks: Default::default(),
             semaphores: HashMap::default(),
             cg_heap: vec![None],
             assertion_stats: HashMap::default(),
@@ -4338,6 +4763,9 @@ impl Simulator {
             block_scope_saves: Vec::new(),
             hoisted_scope: (0, 0),
             trampolined_pids: HashSet::default(),
+            cont_pids: HashSet::default(),
+            delay_pids: HashMap::default(),
+            delay_resumed: HashSet::default(),
             local_gen_stack: Vec::new(),
             class_context_stack: vec![],
             method_local_base: vec![],
@@ -4454,7 +4882,7 @@ impl Simulator {
             pending_nba_instance_triggers: Vec::new(),
             active_task_pids: HashMap::default(),
             event_aliases: HashMap::default(),
-            event_obj_ids: HashMap::default(),
+            event_obj_ids: Default::default(),
             event_obj_slots: HashMap::default(),
             next_event_obj_id: 0,
             class_event_prop_names: None,
@@ -4507,6 +4935,7 @@ impl Simulator {
             clock_generators: Vec::new(),
             clock_gen_src: Vec::new(),
             t0_timing_free: HashSet::default(),
+            t0_event_heads: HashSet::default(),
             t0_pid_ord: HashMap::default(),
             fast_delay_always: HashMap::default(),
             lazy_initial: HashMap::default(),
@@ -4579,8 +5008,7 @@ impl Simulator {
             cg_type_options: HashMap::default(),
             method_receiver_cache: HashMap::default(),
             hint_key_scratch: std::cell::RefCell::new(String::new()),
-            decl_param_scope_cache: std::cell::RefCell::new(None),
-            vif_key_scratch: std::cell::RefCell::new(String::new()),
+            decl_param_scope_cache: std::cell::RefCell::default(),
             spec_frag_fold_cache: RefCell::new(HashMap::default()),
             param_leaf_names: std::cell::OnceCell::new(),
             unpacked_typedef_reps: std::cell::OnceCell::new(),
@@ -4604,7 +5032,6 @@ impl Simulator {
             pending_struct_coll_wb: Vec::new(),
             pending_ret_struct: None,
             class_member_names_cell: std::cell::OnceCell::new(),
-            vif_local_names: HashSet::default(),
             method_def_cache: std::cell::RefCell::new(HashMap::default()),
             string_keyed_member_cache: std::cell::RefCell::new(HashMap::default()),
             nonvirtual_target_cache: std::cell::RefCell::new(HashMap::default()),
@@ -4631,6 +5058,7 @@ impl Simulator {
             method_plans: std::cell::RefCell::new(HashMap::default()),
             meta_frames: Vec::new(),
             meta_pending: 0,
+            declaration_typedefs: None,
             type_tables_gen: 0,
             formal_struct_layouts: HashMap::default(),
             local_type_pool: Vec::new(),
@@ -4771,7 +5199,10 @@ impl Simulator {
             cast_widths,
             packed_named_signed,
             packed_named_signed_props,
+            packed_named_signed_types,
+            packed_named_signed_members,
             packed_named_sign_guard: 0,
+            shift_free_operand: 0,
             fn_decl_cache: HashMap::default(),
             free_fn_table: None,
             class_handle_member_types_cache: None,
@@ -4793,6 +5224,8 @@ impl Simulator {
             comb_level: Vec::new(),
             comb_has_nba: Vec::new(),
             comb_self_exempt: Vec::new(),
+            comb_observer: Vec::new(),
+            comb_has_observer: false,
             comb_par_safe: Vec::new(),
             bsp_buckets: Vec::new(),
             bsp_next_seed: Vec::new(),
@@ -4815,12 +5248,17 @@ impl Simulator {
             comb_time0_fired: false,
             comb_time0_deferred: Vec::new(),
             comb_time0_deferred_done: false,
+            comb_time0_held: Vec::new(),
             comb_dep_offsets: Vec::new(),
             ts_comb: Vec::new(),
             comb_plan: Vec::new(),
             ts_arena: Vec::new(),
             ts_hdr: Vec::new(),
+            ts_has_overflow: false,
             ts_edge: Vec::new(),
+            ts_edge_arena: Vec::new(),
+            ts_edge_hdr: Vec::new(),
+            ts_edge_hdr_tsx: Vec::new(),
             ts_regs: Vec::new(),
             ts_xregs: Vec::new(),
             ts_hdr_tsx: Vec::new(),
@@ -4865,9 +5303,24 @@ impl Simulator {
             ctl_sig: Vec::new(),
             ctl_dsts: Vec::new(),
             ctl_rearm_pending: Vec::new(),
+            ts_ctl: Vec::new(),
+            ts_ctl_by_entry: Vec::new(),
+            ts_ctl_dsts: Vec::new(),
+            ts_ctl_rearm_pending: Vec::new(),
+            case_ctl: Vec::new(),
+            case_ctl_by_entry: Vec::new(),
+            case_ctl_dsts: Vec::new(),
+            case_ctl_rearm_pending: Vec::new(),
             ctl_on: !matches!(std::env::var("XEZIM_CTL_MASK").as_deref(), Ok("0"))
                 && std::env::var_os("XEZIM_BSP_SETTLE").is_none()
                 && std::env::var_os("XEZIM_BSP_SHADOW").is_none(),
+            mux_guard_on: std::env::var("XEZIM_CTL_MUX").as_deref() == Ok("1"),
+            mux_guards: Vec::new(),
+            mux_guard_by_entry: Vec::new(),
+            prof_mux_skipped: 0,
+            ts_mux_stream_on: std::env::var("XEZIM_TS_MUX_STREAM").ok().as_deref() != Some("0"),
+            settle_pop_word: std::env::var("XEZIM_SETTLE_POP_WORD").ok().as_deref() != Some("0"),
+            ts_range_delta: std::env::var("XEZIM_TS_RANGE_DELTA").ok().as_deref() != Some("0"),
             ts_rec0: (0, 0),
             ts_rec_n: 0,
             ts_recs: Vec::new(),
@@ -4902,6 +5355,7 @@ impl Simulator {
             edge_exec_wrote: Vec::new(),
             edge_exec_seen: Vec::new(),
             proc_depth: 0,
+            stmts_depth: 0,
             deferred_comb: Vec::new(),
             in_edge_rescan: false,
             edge_rescan_block_hits: HashMap::default(),
@@ -4924,6 +5378,8 @@ impl Simulator {
             is_edge_signal_non_clock: Vec::new(),
             nba_touched_edge_non_clock: false,
             prof_nba_elided: 0,
+            prof_wide_nba_quiet: 0,
+            prof_wide_nba_cloned: 0,
             event_measure: false,
             event_skip: false,
             event_after: 0,
@@ -4968,6 +5424,7 @@ impl Simulator {
             armed_input_bitmap: Vec::new(),
             armed_input_ranges: Vec::new(),
             armed_input_blocks: Vec::new(),
+            armed_input_masks: Vec::new(),
             edge_block_armed: Vec::new(),
             edge_block_retired: Vec::new(),
             armed_fast_skips: 0,
@@ -5008,7 +5465,7 @@ impl Simulator {
             forever_cont_cache: HashMap::default(),
             settle_inject_bits: Vec::new(),
             settle_inject_sum: Vec::new(),
-            vif_return_pending: false,
+            pending_vif_return: None,
             lhs_leaf_width_cache: HashMap::default(),
             blocking_cont_cache: HashMap::default(),
             share_task_frames,
@@ -5123,13 +5580,22 @@ impl Simulator {
             sampled_watch_site: HashMap::default(),
             sampled_site_clock: HashMap::default(),
             proc_sampled_blocks: Vec::new(),
+            always_sva_names: HashSet::default(),
+            always_sva_clocks: HashSet::default(),
+            sva_clock_watch: Vec::new(),
+            sva_clock_slot_time: None,
             sampled_registering: false,
             pending_t0_triggers: Vec::new(),
             time0_port_edges: Vec::new(),
+            time0_wide_port_edges: Vec::new(),
             time0_alias_edges: Vec::new(),
+            time0_wide_alias_edges: Vec::new(),
+            t0_deferred_ran: HashSet::default(),
             edge_t0_pending: Vec::new(),
             edge_forced_fire: Vec::new(),
             in_pre_process_settle: false,
+            in_pre_time0_init: false,
+            comb_direct_eval: false,
         };
         sim.unpacked_struct_leaves = sim.build_unpacked_struct_leaves();
         sim.has_coll_rows = !sim.module.coll_shapes.is_empty()

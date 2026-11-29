@@ -186,16 +186,60 @@ impl Simulator {
             .return_type
             .clone();
         let su = self.unpacked_struct_of(&rt)?;
-        let plain = su.members.iter().all(|m| {
-            m.declarators.iter().all(|d| d.dimensions.is_empty())
-                && !matches!(self.resolve_dt_ref(&m.data_type), DataType::Struct(_))
-        });
-        if !plain {
+        if !self.struct_members_plain(&su) {
             return None;
         }
         let v = self.eval_expr(arg);
+        self.render_p_plain_struct_value(&su, &v)
+    }
+
+    /// Whether every member of `su` is a scalar of a non-struct type.
+    fn struct_members_plain(&self, su: &crate::ast::types::StructUnionType) -> bool {
+        su.members.iter().all(|m| {
+            m.declarators.iter().all(|d| d.dimensions.is_empty())
+                && !matches!(self.resolve_dt_ref(&m.data_type), DataType::Struct(_))
+        })
+    }
+
+    /// §21.2.1.7: `%p` of a value-parameter declared with a structure type
+    /// (`localparam s_t P = '{3, 4};`), member by member. The parameter holds
+    /// the members' packed concatenation, so it printed as one number.
+    /// `None` for any other name, or an unpacked structure with an
+    /// aggregate member.
+    pub(super) fn render_p_struct_param(&mut self, name: &str) -> Option<String> {
+        if self
+            .local_stack
+            .last()
+            .is_some_and(|f| f.contains_key(name))
+        {
+            return None;
+        }
+        let dt = self.module.param_decl_types.get(name)?.clone();
+        // A packed array of structures (`ps_t [1:0] P`) is not one structure.
+        if matches!(&dt, DataType::TypeReference { dimensions, .. } if !dimensions.is_empty()) {
+            return None;
+        }
+        let v = self.module.parameters.get(name)?.clone();
+        let DataType::Struct(su) = self.resolve_dt(&dt) else {
+            return None;
+        };
+        if su.packed {
+            return Some(self.render_p_packed(&v, &su));
+        }
+        if !self.struct_members_plain(&su) {
+            return None;
+        }
+        self.render_p_plain_struct_value(&su, &v)
+    }
+
+    /// The members of the plain unpacked structure `su` held packed in `v`.
+    fn render_p_plain_struct_value(
+        &mut self,
+        su: &crate::ast::types::StructUnionType,
+        v: &Value,
+    ) -> Option<String> {
         let leaves: HashMap<String, Value> =
-            self.split_packed_struct("", &su, &v).into_iter().collect();
+            self.split_packed_struct("", su, v).into_iter().collect();
         let mut parts = Vec::new();
         for m in &su.members {
             for d in &m.declarators {
@@ -526,7 +570,7 @@ impl Simulator {
     fn p_static_prop_type_name(&mut self, arg: &Expression, cls: &str, prop: &str) -> Option<String> {
         let owners = self.prop_owners(cls);
         let (_, cd) = owners.get(prop)?;
-        let tn = cd.properties.get(prop)?.type_name.clone()?;
+        let tn = cd.properties.get(prop)?.type_name.as_deref()?.clone();
         if !cd.type_param_names.iter().any(|t| *t == tn) {
             return Some(tn);
         }
@@ -548,7 +592,8 @@ impl Simulator {
         if let Some(p) = td.ports.iter().find(|p| p.name.name == name) {
             return Some(p.data_type.clone());
         }
-        for st in &td.items {
+        let items = self.module.resolved_task_items(task, td);
+        for st in items.iter() {
             if let StatementKind::VarDecl {
                 data_type,
                 declarators,
@@ -588,7 +633,7 @@ impl Simulator {
         }
         if self.module.enum_members.contains_key(tn) {
             return Some(DataType::TypeReference {
-                name: crate::ast::types::TypeName {
+                name: Box::new(crate::ast::types::TypeName {
                     scopes: Vec::new(),
                     name: crate::ast::Identifier {
                         name: tn.to_string(),
@@ -596,7 +641,7 @@ impl Simulator {
                     },
                     span: crate::ast::Span::dummy(),
                     bound: Default::default(),
-                },
+                }),
                 dimensions: Vec::new(),
                 type_args: Vec::new(),
                 span: crate::ast::Span::dummy(),
@@ -942,7 +987,7 @@ impl Simulator {
         }
         // §21.2.1.7: each dimension lists its elements left bound first.
         let dims = match self.module.unpacked_decl_dims.get(&scoped) {
-            Some(dd) if dd.len() == dims.len() => dd.clone(),
+            Some(dd) if dd.len() == dims.len() => dd.to_vec(),
             _ => dims,
         };
         Some(self.render_p_class_elems(handle, prop, "", &dims, &dt, su.as_ref()))
@@ -955,6 +1000,7 @@ impl Simulator {
     pub(super) fn render_p_static_fixed(&mut self, cls: &str, prop: &str) -> Option<String> {
         let key = self.static_fixed_key_in(cls, prop)?;
         let decl = key.strip_suffix(prop)?.strip_suffix("::")?;
+        let decl = decl.split('#').next().unwrap_or(decl);
         let cd = self.module.classes.get(decl)?.clone();
         let &(_, lo, hi, _) = cd.static_fixed_arrays.iter().find(|(n, ..)| n == prop)?;
         if let Some(dt) = self.class_prop_decl_type(&cd, prop).cloned()
@@ -965,6 +1011,74 @@ impl Simulator {
             return Some(self.render_p_dims(&key, &[(lo, hi)], &dt));
         }
         self.render_p_var(&key)
+    }
+
+    /// §21.2.1.7: a selected row of a class collection prints in its
+    /// declared dimension order, with the same element type as the whole.
+    pub(super) fn render_p_class_row(&mut self, arg: &Expression) -> Option<String> {
+        let arg = Self::unparen(arg);
+        if !matches!(&arg.kind, ExprKind::Index { .. })
+            && !matches!(&arg.kind, ExprKind::Ident(h)
+                if h.path.last().is_some_and(|seg| !seg.selects.is_empty()))
+        {
+            return None;
+        }
+        let (base, indices) = Self::split_row_selects(arg);
+        if indices.is_empty() {
+            return None;
+        }
+        let (handle, property) = self.class_prop_receiver(&base)?;
+        let mut storage = format!("{handle}#{property}");
+        let dt = self.class_member_coll_type(&storage)?.clone();
+        let mut bounds = if let Some(&(a, b, _)) = self.module.arrays_2d.get(&storage) {
+            vec![a, b]
+        } else {
+            self.module.arrays_nd.get(&storage)?.0.clone()
+        };
+        if indices.len() >= bounds.len() {
+            return None;
+        }
+        if let Some(dims) = self.unpacked_decl_dims_of(&storage)
+            && dims.len() <= bounds.len()
+        {
+            let start = bounds.len() - dims.len();
+            bounds[start..].copy_from_slice(&dims);
+        }
+        let dynamic = self.module.dynamic_arrays.contains(&storage);
+        for (depth, index) in indices.iter().enumerate() {
+            let sequence_index = depth == 0 && dynamic;
+            let bounds = if sequence_index {
+                let last = self.get_queue_size(&storage) as i64 - 1;
+                self.dollar_bound.push(last);
+                0..=last
+            } else {
+                let (left, right) = bounds[depth];
+                left.min(right)..=left.max(right)
+            };
+            let value = self.eval_expr(index).to_i64();
+            if sequence_index {
+                self.dollar_bound.pop();
+            }
+            if let Some(i) = value.filter(|i| bounds.contains(i)) {
+                storage.push_str(&format!("[{i}]"));
+            } else {
+                // §7.4.6: an invalid select yields the declared type's
+                // defaults. This key has no cells, so rendering supplies
+                // the defaults without evaluating the operand again.
+                storage.push_str("[?]");
+            }
+        }
+        let lists: Vec<Vec<i64>> = bounds[indices.len()..]
+            .iter()
+            .map(|&(left, right)| {
+                if left <= right {
+                    (left..=right).collect()
+                } else {
+                    (right..=left).rev().collect()
+                }
+            })
+            .collect();
+        Some(self.render_p_dim_lists(&storage, &lists, &dt))
     }
 
     /// `%p` of an element of a fixed-array class property of unpacked structs

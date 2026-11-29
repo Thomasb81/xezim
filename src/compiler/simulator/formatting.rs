@@ -48,11 +48,7 @@ impl Simulator {
             K::ToLower => Value::from_string(&Self::sv_ascii_case(&v(0).to_sv_string(), false)),
             K::Compare | K::ICompare | K::Order => {
                 let (a, b) = (v(0).to_sv_string(), v(1).to_sv_string());
-                let d = match kind {
-                    K::Compare => Self::sv_strcmp(&a, &b, false),
-                    K::ICompare => Self::sv_strcmp(&a, &b, true),
-                    _ => Self::sv_str_order(&a, &b),
-                };
+                let d = Self::sv_strcmp(&a, &b, matches!(kind, K::ICompare));
                 let mut out = Value::from_u64(d as u64, 32);
                 out.is_signed = true;
                 out
@@ -232,27 +228,6 @@ impl Simulator {
         }
     }
 
-    /// Minimal (leading-zero-trimmed) form of a binary/octal/hex string; x/z
-    /// digits stop the trim, and an all-zero value keeps one digit.
-    pub(super) fn trim_radix_zeros(s: &str) -> String {
-        let t = s.trim_start_matches('0');
-        if t.is_empty() {
-            return "0".to_string();
-        }
-        // §21.2.1.3 automatic sizing: a leading RUN of x (or z) digits
-        // collapses to one, like leading zeros — `%0h` of 8'hxx is "x",
-        // of 16'hxx3f is "x3f". Mixed-case runs (X vs x) keep the first.
-        let mut chars = t.chars();
-        if let Some(first) = chars.next() {
-            if matches!(first, 'x' | 'X' | 'z' | 'Z') {
-                let rest: &str = chars.as_str();
-                let trimmed = rest.trim_start_matches(|c: char| c.eq_ignore_ascii_case(&first));
-                return format!("{}{}", first, trimmed);
-            }
-        }
-        t.to_string()
-    }
-
     /// Full-width octal rendering from a binary string, x/z-aware: a digit is
     /// `x`/`z` when all three bits are, `X`/`Z` when only some are.
     pub(super) fn bin_to_oct_string(bin: &str) -> String {
@@ -334,30 +309,9 @@ impl Simulator {
         )
     }
 
-    /// §21.2.1.2 hex/binary/octal field padding. a reference simulator (and C) pad a bare
-    /// `%Nh` with SPACES around the natural full-width form (`8'h0f` -> `  0f`
-    /// for `%4h`); the leading-`0` flag both selects the minimal
-    /// (leading-zero-trimmed) form AND zero-pads it (`%04h` -> `000f`). A `-`
-    /// flag left-justifies with trailing spaces. Passing `full` (not a
-    /// pre-trimmed core) lets us honour the flag correctly.
+    /// §21.2.1.2–3: trim leading zero digits, preserving each x/z digit.
+    /// Explicit widths pad on the left with zeros or on the right with spaces.
     pub(super) fn push_radix(result: &mut String, full: &str, width: usize, left_align: bool) {
-        // The reference simulator's radix-field model, re-measured
-        // byte-for-byte (commercial tools disagree here; xezim previously
-        // followed the OTHER tool's space-pad-to-natural-width model — the
-        // switch is deliberate, see tests/strings/format_sibling_fixes.rs):
-        //   * bare `%0<r>`: minimal form — leading zeros AND a leading x/z
-        //     run collapse (`%0h` of 16'hxx3f -> "x3f", of 8'hzz -> "z").
-        //   * explicit width W: the core is the value with leading ZEROS
-        //     trimmed only — an x/z run is kept (`%6h` of 8'hzz ->
-        //     "0000zz"). Never truncated below the core (`%2h` of 16'h2a5
-        //     -> "2a5"). Right-justified pads with '0' REGARDLESS of the
-        //     `0` flag (`%4h` == `%04h` of 8'h0f -> "000f"); `-` pads with
-        //     spaces on the right (`%-4h` -> "f   ", `%-08h` of 32'hFF ->
-        //     "ff      "). Zero value: `%4h` of 8'h00 -> "0000".
-        if width == 0 {
-            result.push_str(&Self::trim_radix_zeros(full));
-            return;
-        }
         let t = full.trim_start_matches('0');
         let core = if t.is_empty() { "0" } else { t };
         if core.len() >= width {
@@ -376,7 +330,7 @@ impl Simulator {
     /// (default 6).
     pub(super) fn format_g(x: f64, prec: usize, upper: bool) -> String {
         if x == 0.0 {
-            return "0".to_string();
+            return if x.is_sign_negative() { "-0" } else { "0" }.to_string();
         }
         let p = prec.max(1);
         // C `%g` decides %f-vs-%e on the exponent of the value ROUNDED to p
@@ -520,7 +474,8 @@ impl Simulator {
                         .iter()
                         .map(|d| (d.s0 * 8 + d.s1, d.ctl.as_ref(), &d.value)),
                 );
-                let (lo, hi) = Self::strength_bit(&ds, 0).unwrap_or((0, 0));
+                let wired_and = self.strength_resolution_mode(&name);
+                let (lo, hi) = Self::resolve_strength_bit(&ds, 0, wired_and).unwrap_or((0, 0));
                 return Self::strength_text(lo, hi);
             }
             // §6.6.6: a supply net drives at supply strength.
@@ -612,7 +567,19 @@ impl Simulator {
     /// span of both its levels for an x, nothing for a z, and its value-or-z
     /// (`L`/`H`) when its tristate control is unknown. Drivers combine by
     /// §28.12.2 (see `combine_strength`). `None` when nothing drives it.
-    pub(super) fn strength_bit(ds: &[(i8, i8, Option<bool>, Value)], i: usize) -> Option<(i8, i8)> {
+    fn strength_resolution_mode(&self, name: &str) -> Option<bool> {
+        match self.module.resolved_net_kinds.get(name) {
+            Some(super::elaborate::ResolvedNetKind::Wand) => Some(true),
+            Some(super::elaborate::ResolvedNetKind::Wor) => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_strength_bit(
+        ds: &[(i8, i8, Option<bool>, Value)],
+        i: usize,
+        wired_and: Option<bool>,
+    ) -> Option<(i8, i8)> {
         let mut acc: Option<(i8, i8)> = None;
         for (s0, s1, on, v) in ds {
             // §5.7: an unsized `'1`/`'z`/`'x`/`'0` driver value is a FILL —
@@ -635,7 +602,7 @@ impl Simulator {
             }
             acc = Some(match acc {
                 None => r,
-                Some(a) => Self::combine_strength(a, r),
+                Some(a) => Self::combine_strength(a, r, wired_and),
             });
         }
         acc
@@ -652,7 +619,7 @@ impl Simulator {
     }
 
     /// §28.12.2: combine two strength ranges point by point.
-    pub(super) fn combine_strength(a: (i8, i8), b: (i8, i8)) -> (i8, i8) {
+    pub(super) fn combine_strength(a: (i8, i8), b: (i8, i8), wired_and: Option<bool>) -> (i8, i8) {
         let (mut lo, mut hi) = (i8::MAX, i8::MIN);
         for p in a.0..=a.1 {
             for q in b.0..=b.1 {
@@ -660,6 +627,9 @@ impl Simulator {
                     [p, p]
                 } else if q.abs() > p.abs() {
                     [q, q]
+                } else if let Some(and) = wired_and {
+                    let value = if and { p.min(q) } else { p.max(q) };
+                    [value, value]
                 } else {
                     [p, q]
                 };
@@ -786,39 +756,46 @@ impl Simulator {
         }
         let dt = dt?;
         let inst = self.heap.get(handle)?.as_ref()?;
-        // Gather the parameter bindings this instance carries, leaf class
-        // first so a derived class's parameter shadows an ancestor's.
-        let mut params: HashMap<String, Value> = HashMap::default();
+        // Gather parameter names/values leaf-first for the cache lookup key
+        // without allocating a HashMap or cloning Values on cache hits.
         let mut fingerprint = String::new();
+        let mut seen_params: Vec<&str> = Vec::new();
         let mut cur: Option<&str> = Some(decl_class);
-        let mut seen: HashSet<String> = HashSet::default();
+        let mut guard = 0usize;
         while let Some(cn) = cur {
-            if !seen.insert(cn.to_string()) {
+            guard += 1;
+            if guard > 64 {
                 break;
             }
             let Some(c) = self.module.classes.get(cn) else {
                 break;
             };
             for (pname, _) in &c.param_defaults {
-                if params.contains_key(pname) {
+                if seen_params.contains(&pname.as_str()) {
                     continue;
                 }
+                seen_params.push(pname.as_str());
                 if let Some(v) = inst.properties.get(pname) {
                     fingerprint.push_str(pname);
                     fingerprint.push('=');
                     fingerprint.push_str(&v.to_dec_string());
                     fingerprint.push(';');
-                    params.insert(pname.clone(), v.clone());
                 }
             }
             cur = c.extends.as_deref();
         }
-        if params.is_empty() {
+        if fingerprint.is_empty() {
             return None;
         }
         let key = (decl_class.to_string(), prop.to_string(), fingerprint);
         if let Some(hit) = self.spec_prop_width_cache.borrow().get(&key) {
             return *hit;
+        }
+        let mut params: HashMap<String, Value> = HashMap::default();
+        for pname in seen_params {
+            if let Some(v) = inst.properties.get(pname) {
+                params.insert(pname.to_string(), v.clone());
+            }
         }
         // The instance carries only the CLASS parameters. A range that also
         // references an enclosing-scope parameter (`bit [W+MW-1:0]`) cannot be
@@ -890,7 +867,7 @@ impl Simulator {
                     || sig
                         .type_name
                         .as_ref()
-                        .is_some_and(|t| self.module.classes.contains_key(t))
+                        .is_some_and(|t| self.module.classes.contains_key(t.as_str()))
                 {
                     return None;
                 }
@@ -982,7 +959,7 @@ impl Simulator {
             || sig
                 .type_name
                 .as_ref()
-                .is_some_and(|t| self.module.classes.contains_key(t))
+                .is_some_and(|t| self.module.classes.contains_key(t.as_str()))
             || cd.string_properties.contains(prop)
         {
             return Some(None);
@@ -995,28 +972,39 @@ impl Simulator {
         {
             return None;
         }
-        // `respec_packed_width` answers only for a range that is not constant
-        // on its own (its classification, without the instance) when the
-        // declaring class chain actually has value parameters.
-        let respec = self.class_chain_has_value_params(cn.as_str())
-            && self.module.classes.get(cn.as_str()).is_none_or(|c| {
-                let dims = match self.class_prop_decl_type(c, prop) {
-                    Some(DataType::IntegerVector { dimensions, .. }) if !dimensions.is_empty() => {
-                        dimensions
-                    }
-                    Some(DataType::Implicit { dimensions, .. }) if !dimensions.is_empty() => {
-                        dimensions
-                    }
-                    _ => return false,
-                };
-                dims.iter().any(|d| {
-                    matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
-                        if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
-                            || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
-                })
-            });
-        if respec {
+        let raw_dt = cd.property_types.get(prop);
+        let decl_dt = self.class_prop_decl_type(cd, prop);
+        let resolved_typedef = matches!(raw_dt, Some(DataType::TypeReference { dimensions, type_args, .. }) if dimensions.is_empty() && type_args.is_empty())
+            && decl_dt.is_some_and(|resolved| !std::ptr::eq(resolved, raw_dt.unwrap()));
+        let dims = match decl_dt {
+            Some(DataType::IntegerVector { dimensions, .. }) if !dimensions.is_empty() => {
+                Some(dimensions)
+            }
+            Some(DataType::Implicit { dimensions, .. }) if !dimensions.is_empty() => {
+                Some(dimensions)
+            }
+            _ => None,
+        };
+        let has_param_dims = dims.is_some_and(|dims| {
+            dims.iter().any(|d| {
+                matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
+                    if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
+                        || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
+            })
+        });
+        if has_param_dims && self.class_chain_has_value_params(cn.as_str()) {
             return None;
+        }
+        if resolved_typedef
+            && !has_param_dims
+            && let Some(dt) = decl_dt
+            && (dims.is_some()
+                || matches!(self.resolve_dt(dt), DataType::Struct(su) if su.packed))
+        {
+            let w = crate::elaborate::resolve_type_width(dt, None, Some(&self.module.typedefs));
+            if w > 0 && w != sig.width {
+                return Some(Some(w));
+            }
         }
         Some(Some(sig.width).filter(|w| *w > 0))
     }
@@ -1144,11 +1132,7 @@ impl Simulator {
         }
         let fitted = match self.heap_prop_width(handle, prop) {
             Some(w) => {
-                let mut fitted = if w != val.width {
-                    val.resize_for_assign(w)
-                } else {
-                    val.clone()
-                };
+                let mut fitted = val.resize_for_assign(w);
                 fitted.is_signed = self.class_prop_signed_of(handle, prop);
                 fitted
             }
@@ -1282,10 +1266,7 @@ impl Simulator {
                     && let Some(b) = self.obj_type_param(handle, cn, &name.name.name)
                 {
                     let b = b.trim();
-                    return matches!(b, "real" | "shortreal" | "realtime")
-                        || self.module.typedef_types.get(b).is_some_and(|t| {
-                            super::elaborate::is_type_real_resolved(t, &self.module.typedef_types)
-                        });
+                    return self.concrete_type_real(b);
                 }
                 // §8.25: the state domain of a type parameter belongs to
                 // this object, including when another specialization calls it.

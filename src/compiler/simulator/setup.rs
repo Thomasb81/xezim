@@ -409,7 +409,7 @@ impl Simulator {
                 let span = fb.stmt.span;
                 let stmts = match fb.stmt.kind {
                     StatementKind::SeqBlock { stmts, .. } => stmts,
-                    other => vec![Statement::new(other, fb.stmt.span)],
+                    other => vec![Statement::new(other, fb.stmt.span)].into(),
                 };
                 let pid = self.next_pid;
                 self.next_pid += 1;
@@ -422,7 +422,7 @@ impl Simulator {
                     self.current_scope.clear();
                 }
                 self.process_origin.insert(pid, (span, "final block"));
-                self.run_process_stmts(pid, &ProcCont::from_vec(stmts));
+                self.run_process_stmts(pid, &ProcCont::from_vec(stmts.into_vec()));
                 // A final block's $finish should NOT stop subsequent finals;
                 // re-clear after each.
                 self.finished = false;
@@ -434,9 +434,13 @@ impl Simulator {
         if self.vpi_cb_mask != 0 {
             self.vpi_end_of_simulation();
         }
-        if self.code_cov.is_some() {
-            self.emit_coverage_summary();
-        }
+        // Assertion + coverage summary (always when any data was recorded;
+        // the JSON database goes to XEZIM_COV_DB, else to xezim_cov.json when
+        // at least one stat exists). It follows the `final` blocks and the
+        // last slot's deferred reports, which mature above (§16.4): a run
+        // without code coverage wrote it at the end of the event loop,
+        // before those were counted.
+        self.emit_coverage_summary();
         // Flush any `--warn-x` reports captured during the final region.
         self.drain_warn_x();
         self.drain_value_trace();
@@ -819,7 +823,9 @@ impl Simulator {
     /// a child instance's processes at its instantiation, a bound instance's
     /// after all of its host's own items — except that the `initial` blocks
     /// that cannot suspend all run as one group, at the position of the
-    /// first of them. Static initializers keep running first. Clock
+    /// first of them. Within each root, unguarded event-headed always
+    /// processes arm before the ordinary start batch. Static initializers
+    /// run first. Clock
     /// generators take their slot in the same order (`ClockGen::t0_rank`).
     pub(super) fn order_time0_processes(&mut self) {
         let pids = self.event_queue.slot_pids(0);
@@ -875,7 +881,7 @@ impl Simulator {
                 let info = match self.process_origin.get(&pid) {
                     Some((span, kind @ ("initial block" | "always block"))) => {
                         let scope = self.process_scope_hint.get(&pid).map_or("", String::as_str);
-                        let (root, pos) = position(scope, span.start);
+                        let (root, pos) = position(scope, span.start as usize);
                         let grouped =
                             *kind == "initial block" && self.t0_timing_free.contains(&pid);
                         if grouped {
@@ -890,24 +896,24 @@ impl Simulator {
                 };
                 placed.push((pid, info));
             }
-            type Key = (u8, usize, Vec<usize>, Vec<usize>, usize);
-            let key_of = |i: usize, info: &Option<(usize, Vec<usize>, bool)>| -> Key {
+            type Key = (u8, usize, bool, Vec<usize>, Vec<usize>, usize);
+            let key_of = |i: usize, pid: usize, info: &Option<(usize, Vec<usize>, bool)>| -> Key {
                 match info {
-                    None => (0, 0, Vec::new(), Vec::new(), i),
+                    None => (0, 0, false, Vec::new(), Vec::new(), i),
                     Some((root, pos, grouped)) => {
                         let at = if *grouped {
                             anchor[root].clone()
                         } else {
                             pos.clone()
                         };
-                        (1, *root, at, pos.clone(), i)
+                        (1, *root, !self.t0_event_heads.contains(&pid), at, pos.clone(), i)
                     }
                 }
             };
             let mut keyed: Vec<(Key, usize)> = placed
                 .iter()
                 .enumerate()
-                .map(|(i, (pid, info))| (key_of(i, info), *pid))
+                .map(|(i, (pid, info))| (key_of(i, *pid, info), *pid))
                 .collect();
             keyed.sort();
             let gen_ranks: Vec<(usize, usize)> = self
@@ -915,7 +921,7 @@ impl Simulator {
                 .iter()
                 .map(|(gi, scope, span)| {
                     let (root, pos) = position(scope, *span);
-                    let k: Key = (1, root, pos.clone(), pos, usize::MAX);
+                    let k: Key = (1, root, true, pos.clone(), pos, usize::MAX);
                     (*gi, keyed.partition_point(|(kk, _)| *kk < k))
                 })
                 .collect();
@@ -934,6 +940,7 @@ impl Simulator {
         }
         self.t0_pid_ord = rank;
         self.t0_timing_free = HashSet::default();
+        self.t0_event_heads = HashSet::default();
     }
 
     /// Account one event popped from the current slot against the FIFO rank
@@ -1424,12 +1431,23 @@ impl Simulator {
             StatementKind::Case { items, .. } => items
                 .iter()
                 .any(|it| Self::stmt_contains_delay_control(&it.stmt)),
-            StatementKind::For { body, .. }
-            | StatementKind::While { body, .. }
-            | StatementKind::DoWhile { body, .. }
-            | StatementKind::Repeat { body, .. }
-            | StatementKind::Forever { body }
-            | StatementKind::Foreach { body, .. } => Self::stmt_contains_delay_control(body),
+            StatementKind::RandCase { items } => items
+                .iter()
+                .any(|(_, s)| Self::stmt_contains_delay_control(s)),
+            StatementKind::Wait { stmt: inner, .. }
+            | StatementKind::RsAction { body: inner }
+            | StatementKind::For { body: inner, .. }
+            | StatementKind::While { body: inner, .. }
+            | StatementKind::DoWhile { body: inner, .. }
+            | StatementKind::Repeat { body: inner, .. }
+            | StatementKind::Forever { body: inner }
+            | StatementKind::Foreach { body: inner, .. } => {
+                Self::stmt_contains_delay_control(inner)
+            }
+            StatementKind::WaitOrder { pass, fail, .. } => [pass, fail]
+                .into_iter()
+                .flatten()
+                .any(|b| Self::stmt_contains_delay_control(b)),
             _ => false,
         }
     }
@@ -1475,12 +1493,23 @@ impl Simulator {
             StatementKind::Case { items, .. } => items
                 .iter()
                 .any(|it| Self::stmt_contains_event_control(&it.stmt)),
-            StatementKind::For { body, .. }
-            | StatementKind::While { body, .. }
-            | StatementKind::DoWhile { body, .. }
-            | StatementKind::Repeat { body, .. }
-            | StatementKind::Forever { body }
-            | StatementKind::Foreach { body, .. } => Self::stmt_contains_event_control(body),
+            StatementKind::RandCase { items } => items
+                .iter()
+                .any(|(_, s)| Self::stmt_contains_event_control(s)),
+            StatementKind::Wait { stmt: inner, .. }
+            | StatementKind::RsAction { body: inner }
+            | StatementKind::For { body: inner, .. }
+            | StatementKind::While { body: inner, .. }
+            | StatementKind::DoWhile { body: inner, .. }
+            | StatementKind::Repeat { body: inner, .. }
+            | StatementKind::Forever { body: inner }
+            | StatementKind::Foreach { body: inner, .. } => {
+                Self::stmt_contains_event_control(inner)
+            }
+            StatementKind::WaitOrder { pass, fail, .. } => [pass, fail]
+                .into_iter()
+                .flatten()
+                .any(|b| Self::stmt_contains_event_control(b)),
             _ => false,
         }
     }
@@ -1558,6 +1587,47 @@ impl Simulator {
             StatementKind::VarDecl { .. } | StatementKind::ParamDecl { .. } => true,
             _ => false,
         }
+    }
+
+    /// §9.2.2.1, §9.4.1: a free-running delay loop body: at least one wait,
+    /// every wait a delay control (no `@`; `wait` is not plain stimulus), and
+    /// plain-stimulus statements only. `always begin #(d); ... end` is the
+    /// same process as the delay-headed `always #(d) ...`, which becomes a
+    /// process FSM by default; so is an `initial forever` of this shape.
+    pub(super) fn stmt_is_delay_loop(&self, stmt: &Statement) -> bool {
+        Self::count_timing_controls(stmt) >= 1
+            && !Self::stmt_contains_event_control(stmt)
+            && self.stmt_is_plain_stimulus(stmt)
+    }
+
+    /// An initial body of untimed set-up followed by a delay-only `forever`
+    /// (§9.2.2.1: the `always` form of the same loop). A delay sequence that
+    /// ends (a reset script, an ordering probe) is not one and keeps the AST
+    /// path its pinned traces rely on.
+    pub(super) fn stmts_end_in_delay_loop(&self, stmts: &[Statement]) -> bool {
+        let Some((last, setup)) = stmts.split_last() else {
+            return false;
+        };
+        matches!(last.kind, StatementKind::Forever { .. })
+            && self.stmt_is_delay_loop(last)
+            && setup
+                .iter()
+                .all(|st| Self::count_timing_controls(st) == 0 && self.stmt_is_plain_stimulus(st))
+    }
+
+    /// The structural half of `stmts_end_in_delay_loop`, for a pending
+    /// initial whose names are not yet its instance's: it must be
+    /// materialized for the full check to see it.
+    pub(super) fn source_ends_in_delay_forever(stmt: &Statement) -> bool {
+        let last = match &stmt.kind {
+            StatementKind::SeqBlock { stmts, .. } => stmts.last(),
+            _ => Some(stmt),
+        };
+        last.is_some_and(|l| {
+            matches!(l.kind, StatementKind::Forever { .. })
+                && Self::count_timing_controls(l) >= 1
+                && !Self::stmt_contains_event_control(l)
+        })
     }
 
     /// True when an identifier in `e` is a `virtual <iface>` variable: the
@@ -1714,9 +1784,9 @@ impl Simulator {
             }
             for c in &cands {
                 if let Some(td) = self.module.tasks.get(c.as_str()) {
-                    return td.items.iter().any(|st| self.stmt_is_blocking(st))
-                        || td
-                            .items
+                    let items = self.module.resolved_task_items(c, td);
+                    return items.iter().any(|st| self.stmt_is_blocking(st))
+                        || items
                             .iter()
                             .any(|st| self.stmt_calls_blocking_task(st, scope, depth - 1));
                 }
@@ -1789,7 +1859,84 @@ impl Simulator {
         }
     }
 
+    fn leading_event(stmt: &Statement) -> Option<&EventControl> {
+        match &stmt.kind {
+            StatementKind::TimingControl {
+                control: TimingControl::Event(event),
+                ..
+            } => Some(event),
+            StatementKind::SeqBlock { stmts, .. } => stmts.first().and_then(Self::leading_event),
+            _ => None,
+        }
+    }
+
+    fn early_event_head<'a>(&self, mut stmt: &'a Statement) -> Option<&'a EventControl> {
+        loop {
+            match &stmt.kind {
+                StatementKind::SeqBlock { stmts, .. } => {
+                    let (first, rest) = stmts.split_first()?;
+                    if rest.iter().any(|s| self.stmt_needs_process_context(s, 0)) {
+                        return None;
+                    }
+                    stmt = first;
+                }
+                StatementKind::TimingControl {
+                    control: TimingControl::Event(event),
+                    stmt: body,
+                } if !self.stmt_needs_process_context(body, 0)
+                    && !matches!(event, EventControl::EventExpr(terms) if terms.iter().any(|t| t.iff.is_some())) =>
+                {
+                    return Some(event);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn register_event_always_process(&mut self, ab: &AlwaysBlock) {
+        let forever_stmt = Statement::new(
+            StatementKind::Forever {
+                body: Box::new(ab.stmt.clone()),
+            },
+            ab.stmt.span,
+        );
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        if !ab.scope.is_empty() {
+            self.process_scope_hint.insert(pid, ab.scope.clone());
+        }
+        self.process_origin
+            .insert(pid, (ab.stmt.span, "always block"));
+        self.event_queue.schedule(0, pid, vec![forever_stmt].into());
+    }
+
     pub(super) fn classify_one_always_block(
+        &mut self,
+        ab: AlwaysBlock,
+        lazy: Option<LazyAlways>,
+    ) -> Option<AlwaysBlock> {
+        // §4.4.2, §9.2.2: arm simple event heads before startup writes.
+        // Guarded events and bodies that perform another wait keep their
+        // source-order starts.
+        let event_head = ab.kind == AlwaysKind::Always
+            && self.early_event_head(&ab.stmt).is_some_and(|event| {
+                let saved = self.name_resolve_hint.borrow().clone();
+                if !ab.scope.is_empty() {
+                    *self.name_resolve_hint.borrow_mut() = Some(ab.scope.clone());
+                }
+                let clocking = self.is_clocking_event(event);
+                *self.name_resolve_hint.borrow_mut() = saved;
+                !clocking
+            });
+        let first_pid = self.next_pid;
+        let remaining = self.classify_always_block(ab, lazy);
+        if event_head {
+            self.t0_event_heads.extend(first_pid..self.next_pid);
+        }
+        remaining
+    }
+
+    fn classify_always_block(
         &mut self,
         ab: AlwaysBlock,
         lazy: Option<LazyAlways>,
@@ -1797,6 +1944,28 @@ impl Simulator {
         // (Body of the original `for ab in blocks.into_iter()` loop, with
         // each `continue` rewritten as `return None` and each `remaining.push`
         // rewritten as `return Some(...)`.)
+        Self::sva_stmt_names(&ab.stmt, false, &mut self.always_sva_names);
+        Self::sva_stmt_clocks(&ab.stmt, &mut self.always_sva_clocks);
+        // §9.4.2: a selected object's property can change on an object
+        // write or when the receiver is replaced. The procedural waiter
+        // follows both, including when the receiver starts out null.
+        let indexed_object_head = if !self.module.classes.is_empty()
+            && let Some(event) = Self::leading_event(&ab.stmt)
+        {
+            let saved_hint = self.name_resolve_hint.borrow().clone();
+            if !ab.scope.is_empty() {
+                *self.name_resolve_hint.borrow_mut() = Some(ab.scope.clone());
+            }
+            let found = self.event_needs_indexed_class_waiter(event);
+            *self.name_resolve_hint.borrow_mut() = saved_hint;
+            found
+        } else {
+            false
+        };
+        if indexed_object_head {
+            self.register_event_always_process(&ab);
+            return None;
+        }
         // Roadmap 11-12 (opt-in XEZIM_PROC_FSM=1): a MULTI-WAIT always body
         // (an event/delay head plus at least one more wait inside) is served
         // by the edge path only through per-fire AST continuations — compile
@@ -1820,22 +1989,22 @@ impl Simulator {
         if !ab.scope.is_empty() {
             *self.name_resolve_hint.borrow_mut() = Some(ab.scope.clone());
         }
+        Self::take_star_kept_own_write();
         let extracted = self.extract_sensitivity(&ab.stmt);
+        let star_kept_own_write = Self::take_star_kept_own_write();
         // §14.13: a clocking event is delivered after sampling/NBA, rather
         // than as the raw clock edge returned by extract_sensitivity.
-        fn leading_event(stmt: &Statement) -> Option<&EventControl> {
-            match &stmt.kind {
-                StatementKind::TimingControl {
-                    control: TimingControl::Event(event),
-                    ..
-                } => Some(event),
-                StatementKind::SeqBlock { stmts, .. } => stmts.first().and_then(leading_event),
-                _ => None,
-            }
-        }
         let clocking_head =
-            leading_event(&ab.stmt).is_some_and(|event| self.is_clocking_event(event));
+            Self::leading_event(&ab.stmt).is_some_and(|event| self.is_clocking_event(event));
         *self.name_resolve_hint.borrow_mut() = saved_hint;
+        if ab.kind == AlwaysKind::Always
+            && matches!(Self::leading_event(&ab.stmt), Some(EventControl::Star | EventControl::ParenStar))
+            && extracted.as_ref().is_some_and(|(sens, body)| {
+                sens.is_empty() && self.stmt_is_blocking(body)
+            })
+        {
+            return None;
+        }
         if let Some((sens, body)) = extracted {
             if !sens.is_empty() {
                 let all_level = sens.iter().all(|s| s.edge == EdgeKind::AnyEdge);
@@ -1899,10 +2068,18 @@ impl Simulator {
                 // (`always @(big[i])` on a large memory) has no dependency
                 // edge the comb path could wake on; such a block runs as a
                 // process below.
+                // §9.4.2.2: an `@*` block that reads a variable it writes
+                // with `<=` (`dot <= b; prod <= a * dot;`) has that variable
+                // in its sensitivity, and the NBA update wakes it again in
+                // the same time step. The comb path leaves every variable a
+                // block writes out of its dependencies, so it ran the block
+                // once and `prod` kept the old `dot`, a cycle late. Such a
+                // block runs as a waiting process below instead.
                 if all_level
                     && !clocking_head
                     && !has_named_event
                     && !self_ref
+                    && !star_kept_own_write
                     && !self.stmt_is_blocking(&body)
                     && !self.stmt_calls_blocking_task(&body, &ab.scope, 3)
                     && !sens.iter().any(|s| self.sens_unnamed_cell(s))
@@ -2005,8 +2182,41 @@ impl Simulator {
                                 // for an unusual shape and follows §9.4.2 exactly.
                                 let sens_covered =
                                     sens_ids.iter().all(|id| read_id_union.contains(id));
+                                let alias_agree = self.collapsed_port_children.is_empty() || {
+                                    let resolve_alias = |name: &str| -> Vec<(usize, u8)> {
+                                        let mut out: Vec<(usize, u8)> = Vec::new();
+                                        if let Some(scope) = &scope_hint {
+                                            let scoped = format!("{}.{}", scope, name);
+                                            if let Some(&id) = name_to_id.get(scoped.as_str()) {
+                                                out.push((id, self.alias_t0_kind(&scoped, id)));
+                                            }
+                                        }
+                                        if let Some(&id) = name_to_id.get(name) {
+                                            out.push((id, self.alias_t0_kind(name, id)));
+                                        } else if let Some(stripped) = name.strip_prefix(&top_prefix)
+                                        {
+                                            if let Some(&id) = name_to_id.get(stripped) {
+                                                out.push((id, self.alias_t0_kind(stripped, id)));
+                                            }
+                                        }
+                                        out
+                                    };
+                                    let mut sens_pairs: HashSet<(usize, u8)> = HashSet::default();
+                                    for s in &sens {
+                                        for pair in resolve_alias(s.signal_name.as_str()) {
+                                            sens_pairs.insert(pair);
+                                        }
+                                    }
+                                    let read_pairs: HashSet<(usize, u8)> = b_reads
+                                        .difference(&b_writes)
+                                        .filter(|r| !is_param(r.as_str()))
+                                        .flat_map(|r| resolve_alias(r.as_str()))
+                                        .collect();
+                                    sens_pairs == read_pairs
+                                };
                                 reads_covered
                                     && sens_covered
+                                    && alias_agree
                                     && (select_masks.is_empty()
                                         || self.body_reads_within_masks(
                                             &body,
@@ -2024,24 +2234,19 @@ impl Simulator {
                         scope: ab.scope,
                     });
                 }
-                if clocking_head || self.event_needs_value_waiter(&sens, &ab.scope) {
-                    if self.try_register_proc_fsm(&ab.stmt, &ab.scope, true, "always block") {
-                        return None;
+                // `star_kept_own_write`: a process arms `@*` only after the
+                // body has run, so the body's own blocking writes (`x[7:4] =
+                // x[7:4] + 1` beside `x[3:0] <= b`) cannot wake it, while the
+                // NBA update (or external write after suspension) does. An edge
+                // block re-detects writes made while it runs and would wake
+                // itself on them again and again.
+                if clocking_head
+                    || star_kept_own_write
+                    || self.event_needs_value_waiter(&sens, &ab.scope)
+                {
+                    if !self.try_register_proc_fsm(&ab.stmt, &ab.scope, true, "always block") {
+                        self.register_event_always_process(&ab);
                     }
-                    let forever_stmt = Statement::new(
-                        StatementKind::Forever {
-                            body: Box::new(ab.stmt.clone()),
-                        },
-                        ab.stmt.span,
-                    );
-                    let pid = self.next_pid;
-                    self.next_pid += 1;
-                    if !ab.scope.is_empty() {
-                        self.process_scope_hint.insert(pid, ab.scope.clone());
-                    }
-                    self.process_origin
-                        .insert(pid, (ab.stmt.span, "always block"));
-                    self.event_queue.schedule(0, pid, vec![forever_stmt].into());
                     return None;
                 }
                 let mut dropped_terms: Vec<String> = Vec::new();
@@ -2258,11 +2463,73 @@ impl Simulator {
                 });
                 return None;
             }
-            return Some(AlwaysBlock {
-                kind: ab.kind,
-                stmt: body,
-                scope: ab.scope,
-            });
+            if Self::event_list_shape(&ab.stmt) == EventListShape::Implicit {
+                // §9.4.2.2: a suspending `@*` whose inferred sensitivity is empty
+                // can never trigger, so do not strip `@*` into a combinational block.
+                if self.stmt_is_blocking(&body)
+                    || Self::stmt_contains_delay_control(&body)
+                    || Self::stmt_contains_event_control(&body)
+                    || self.stmt_calls_blocking_task(&body, &ab.scope, 3)
+                {
+                    return None;
+                }
+                return Some(AlwaysBlock {
+                    kind: ab.kind,
+                    stmt: body,
+                    scope: ab.scope,
+                });
+            }
+            // §23.3.3: an explicit event control whose expressions have no
+            // signal references (e.g. `always @(posedge clk)` inside a module
+            // where `.clk(1'b0)` / `.clk(1'b1)` was constant-substituted) fires
+            // at time 0 when an actual's value differs from the port's pre-t0
+            // default (`X` for 4-state, `0` for 2-state). Plain literal controls
+            // (`always @(posedge 1'b1)`) never fire.
+            if !ab.scope.is_empty()
+                && !self.module.input_port_actuals.is_empty()
+                && let Some(EventControl::EventExpr(items)) = Self::leading_event(&ab.stmt)
+            {
+                let top_prefix = format!("{}.", self.module.name);
+                let inst = ab.scope.strip_prefix(&top_prefix).unwrap_or(&ab.scope);
+                let matching: Vec<(EdgeKind, Expression, bool)> = items
+                    .iter()
+                    .filter(|ee| ee.iff.is_none() && ee.expr.span != crate::ast::Span::dummy())
+                    .filter_map(|ee| {
+                        let port = self.module.input_port_actuals.iter().find(|port| {
+                            Self::port_formal_inst(port.formal()) == inst
+                                && port.actual().span == ee.expr.span
+                        })?;
+                        let edge = match ee.edge {
+                            Some(Edge::Posedge) => EdgeKind::Posedge,
+                            Some(Edge::Negedge) => EdgeKind::Negedge,
+                            Some(Edge::Edge) => EdgeKind::LsbEdge,
+                            None => EdgeKind::AnyEdge,
+                        };
+                        Some((edge, ee.expr.clone(), port.two_state()))
+                    })
+                    .collect();
+                let fires = matching.into_iter().any(|(edge, expr, two_state)| {
+                    let cur = self.eval_expr(&expr);
+                    let prev = if two_state {
+                        Value::zero(cur.width)
+                    } else {
+                        Value::all_x(cur.width)
+                    };
+                    value_event_fires(edge, &prev, &cur)
+                });
+                if fires {
+                    let stmts = match body.kind {
+                        StatementKind::SeqBlock { stmts, .. } => stmts,
+                        other => vec![Statement::new(other, body.span)].into(),
+                    };
+                    let pid = self.next_pid;
+                    self.next_pid += 1;
+                    self.process_scope_hint.insert(pid, ab.scope.clone());
+                    self.process_origin.insert(pid, (ab.stmt.span, "always block"));
+                    self.event_queue.schedule(0, pid, stmts.into_vec().into());
+                }
+            }
+            return None;
         }
         if ab.kind == AlwaysKind::Always {
             if let StatementKind::TimingControl {
@@ -2270,7 +2537,13 @@ impl Simulator {
                 stmt: body,
             } = &ab.stmt.kind
             {
+                // §3.14.1: quantize an extracted clock at the declaring
+                // module's precision, including roots under the multi-top wrapper.
+                let saved_scope = self.timescale_scope_override.replace(ab.scope.clone());
+                let saved_hint = self.name_resolve_hint.replace(Some(ab.scope.clone()));
                 let delay_val = self.eval_delay_ticks(d);
+                self.timescale_scope_override = saved_scope;
+                self.name_resolve_hint.replace(saved_hint);
                 // A delay that reads a runtime variable (`#(half)` reconfigured
                 // at runtime — the PLL refclk/vco reprogramming pattern) must
                 // re-evaluate every toggle; never freeze it into a fixed
@@ -2292,7 +2565,7 @@ impl Simulator {
                         self.clock_gen_src.push((
                             self.clock_generators.len(),
                             ab.scope.clone(),
-                            ab.stmt.span.start,
+                            ab.stmt.span.start as usize,
                         ));
                         self.clock_generators.push(clock_gen);
                         return None;
@@ -2367,7 +2640,11 @@ impl Simulator {
                 // becomes a bytecode FSM — resumes re-enter at a saved pc
                 // instead of re-walking the AST continuation chain.
                 {
-                    let fsm_on = self.proc_fsm_mode == 1;
+                    // By default (unset), a body whose only waits are delays
+                    // (`always begin #(d); ... end`) is admitted like the
+                    // delay-headed form above (§9.4.1).
+                    let fsm_on = self.proc_fsm_mode == 1
+                        || (self.proc_fsm_mode == 2 && self.stmt_is_delay_loop(&ab.stmt));
                     if fsm_on
                         && self.try_register_proc_fsm(&ab.stmt, &ab.scope, true, "always block")
                     {
@@ -2430,6 +2707,11 @@ impl Simulator {
         compiler.set_scope_hint(scope_hint);
         compiler.set_tasks(&self.module.tasks);
         compiler.set_functions(&self.module.functions);
+        compiler.set_deferred_callables(
+            &self.module.deferred_function_bodies,
+            &self.module.deferred_task_bodies,
+            &self.module.packages,
+        );
         compiler.set_params(&self.module.parameters);
         compiler.set_param_leaf_idx(self.param_leaf_index());
         compiler.set_cast_widths(&self.cast_widths);
@@ -2451,6 +2733,7 @@ impl Simulator {
         compiler.set_array_first_id(&self.array_first_id);
         compiler.set_string_signals(&self.module.string_signals);
         compiler.set_signal_real(&self.signal_real);
+        compiler.set_signal_two_state(&self.signal_two_state);
         // `<top>.<path>` reads (a testbench's `tb.dut.x` macros) resolve as
         // in every other compiled block; without it each one fell back and
         // the whole body stayed on the AST process path.
@@ -2470,6 +2753,19 @@ impl Simulator {
             .into_iter()
             .map(|ev| (ev, None, None))
             .collect();
+        if !self.module.classes.is_empty() && !waits.is_empty() {
+            let saved_hint = self.name_resolve_hint.borrow().clone();
+            if !scope.is_empty() {
+                *self.name_resolve_hint.borrow_mut() = Some(scope.to_string());
+            }
+            let needs_class_waiter = waits
+                .iter()
+                .any(|(event, _, _)| self.event_needs_indexed_class_waiter(event));
+            *self.name_resolve_hint.borrow_mut() = saved_hint;
+            if needs_class_waiter {
+                return false;
+            }
+        }
         let wait_is_clocking: Vec<bool> = if self.clocking_meta.is_empty() {
             vec![false; waits.len()]
         } else {
@@ -2533,17 +2829,28 @@ impl Simulator {
             }
         }
         let cb = cb;
-        // Gate: fallback-free, at least one wait (else it belongs on the
-        // comb/edge paths), and no process-local frame reads (the FSM has
-        // no AST call frames).
-        let non_systask_fallback = cb.instructions.iter().any(|i| match i {
-            Insn::StmtFallback(payload) => !matches!(
-                &payload.0.kind,
-                StatementKind::Expr(e) if matches!(&e.kind, ExprKind::SystemCall { .. })
-            ),
-            _ => false,
+        // The FSM needs a wait and cannot read an AST process-local frame.
+        // A system task from an inlined function body arrives wrapped in the
+        // function's name for `%m` and carries its formals with it; it is
+        // still only a system task.
+        let mut delayed_nba = false;
+        let unsupported_fallback = cb.instructions.iter().any(|i| {
+            let Insn::StmtFallback(payload) = i else {
+                return false;
+            };
+            // A delayed NBA captures its operands and enqueues an update
+            // without suspending. Keep that operation on the AST scheduler
+            // path while compiling the surrounding process (§9.4.5).
+            if let StatementKind::NonblockingAssign { rvalue, .. } = &payload.0.kind
+                && Self::intra_delay_marker(rvalue).is_some()
+                && payload.2.is_empty()
+            {
+                delayed_nba = true;
+                return false;
+            }
+            Self::fallback_system_task(&payload.0).is_none()
         });
-        if non_systask_fallback
+        if unsupported_fallback
             || cb
                 .instructions
                 .iter()
@@ -2591,7 +2898,11 @@ impl Simulator {
             pid,
             Box::new(ProcFsm {
                 writes: Self::compiled_block_write_ids(&cb).map(Arc::from),
-                ts: self.lower_proc_fsm_ts(&cb),
+                ts: if delayed_nba {
+                    None
+                } else {
+                    self.lower_proc_fsm_ts(&cb)
+                },
                 compiled: cb,
                 waits,
                 wait_is_clocking,
@@ -2884,6 +3195,8 @@ impl Simulator {
             .unwrap_or(false)
         {
             let verbose = std::env::var("XEZIM_JIT_VERBOSE").is_ok();
+            let mut candidates = safe;
+            self.filter_aot_candidates(&blocks, &mut candidates, "comb");
             let mut names: Vec<(usize, String)> = Vec::new();
             let mut fns: Vec<String> = Vec::new();
             // XEZIM_AOT_TEMPLATE=1: emit ONE body per canonical block shape
@@ -2900,7 +3213,7 @@ impl Simulator {
                     .enumerate()
                     .filter_map(|(idx, b)| {
                         let cb = b.as_ref()?;
-                        if !safe[idx] {
+                        if !candidates[idx] {
                             return None;
                         }
                         Some((idx, cb.instructions.clone(), cb.num_regs))
@@ -2962,7 +3275,7 @@ impl Simulator {
                     break;
                 }
                 let Some(cb) = b else { continue };
-                if !safe[idx] {
+                if !candidates[idx] {
                     continue;
                 }
                 let name = format!("xezim_aot_cb_{idx}");
@@ -3022,10 +3335,10 @@ impl Simulator {
                 }
             }
             chatter!(
-                "[AOT] comb entries compiled {}/{} (width-safe candidates {})",
+                "[AOT] comb entries compiled {}/{} (native candidates {})",
                 n,
                 self.comb_entries.len(),
-                safe.iter().filter(|&&x| x).count()
+                candidates.iter().filter(|&&x| x).count()
             );
             return;
         }
@@ -3163,7 +3476,7 @@ impl Simulator {
                     return self.module.name.clone();
                 }
                 if let Some(inst) = self.instance_by_path(p) {
-                    return inst.def_name.clone();
+                    return inst.def_name.to_string();
                 }
                 match p.rsplit_once('.') {
                     Some((up, _)) => p = up,
@@ -3938,6 +4251,16 @@ impl Simulator {
                 self.ctl_rearm(s);
             }
         }
+        if !self.ts_ctl_rearm_pending.is_empty() {
+            for s in std::mem::take(&mut self.ts_ctl_rearm_pending) {
+                self.ts_ctl_rearm(s);
+            }
+        }
+        if !self.case_ctl_rearm_pending.is_empty() {
+            for s in std::mem::take(&mut self.case_ctl_rearm_pending) {
+                self.case_ctl_rearm(s);
+            }
+        }
         for e in list {
             self.prof_clock_tree_evals += 1;
             if !matches!(
@@ -4006,7 +4329,9 @@ impl Simulator {
                         .comb_dep_edges
                         .get(g.pos as usize)
                         .is_some_and(|d| d.mask == 0);
+                    // A mux still depends on its selected data arm.
                     if masked
+                        && matches!(g.op, FusedGate::Bin2 { .. })
                         && self.signal_table[g.other.sig_id as usize]
                             .get_bit_code(g.other.bit as usize)
                             == g.ctl
@@ -4158,7 +4483,8 @@ impl Simulator {
                         }
                         Insn::StmtFallback(..)
                         | Insn::EvalExprFallback(..)
-                        | Insn::LoadDynElem(..) => ranged = false,
+                        | Insn::LoadDynElem(..)
+                        | Insn::QueuePop(..) => ranged = false,
                         _ => {}
                     }
                 }

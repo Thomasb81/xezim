@@ -54,25 +54,123 @@ impl Simulator {
             });
         match fixed_tail.as_deref() {
             Some([d2]) => {
-                self.module.arrays.remove(scoped);
-                self.module
-                    .arrays_2d
-                    .insert(scoped.to_string(), ((0, 63), *d2, width));
+                class_metadata!(self.module.arrays, remove(scoped));
+                class_metadata!(
+                    self.module.arrays_2d,
+                    insert(scoped.to_string(), ((0, 63), *d2, width))
+                );
             }
             Some(dims) if dims.len() >= 2 => {
-                self.module.arrays.remove(scoped);
+                class_metadata!(self.module.arrays, remove(scoped));
                 let mut shape = vec![(0, 63)];
                 shape.extend_from_slice(dims);
-                self.module
-                    .arrays_nd
-                    .insert(scoped.to_string(), (shape, width));
+                class_metadata!(
+                    self.module.arrays_nd,
+                    insert(scoped.to_string(), (shape, width))
+                );
             }
             _ => {
-                self.module
-                    .arrays
-                    .insert(scoped.to_string(), (0, 63, width));
+                class_metadata!(
+                    self.module.arrays,
+                    insert(scoped.to_string(), (0, 63, width))
+                );
             }
         }
+    }
+
+    /// Resolve a property's packed width from its declaration (following
+    /// class-local typedefs and class/instance value parameters) when
+    /// elaboration's static width may differ (inherited packed typedefs or
+    /// parameter-sized ranges).
+    fn resolve_prop_packed_width(
+        &self,
+        cdef: &crate::compiler::elaborate::ElaboratedClass,
+        prop: &str,
+        instance: &ClassInstance,
+        params_cache: &mut Option<Option<HashMap<String, Value>>>,
+    ) -> Option<u32> {
+        let raw_dt = cdef.property_types.get(prop)?;
+        let decl_dt = self.class_prop_decl_type(cdef, prop)?;
+        let via_typedef = !std::ptr::eq(decl_dt, raw_dt);
+        let (dims, is_packed_struct) = match decl_dt {
+            DataType::IntegerVector { dimensions, .. } if !dimensions.is_empty() => {
+                (dimensions.as_slice(), false)
+            }
+            DataType::Implicit { dimensions, .. } if !dimensions.is_empty() => {
+                (dimensions.as_slice(), false)
+            }
+            DataType::Struct(su) if su.packed && via_typedef => (su.dimensions.as_slice(), true),
+            _ => return None,
+        };
+        let param_dependent = dims.iter().any(|d| {
+            matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
+                if super::elaborate::const_eval_i64_with_params(left, None).is_none()
+                    || super::elaborate::const_eval_i64_with_params(right, None).is_none())
+        });
+        if !param_dependent && !is_packed_struct && !via_typedef {
+            return None;
+        }
+        if !param_dependent && !is_packed_struct {
+            let w = super::elaborate::resolve_type_width(decl_dt, None, Some(&self.module.typedefs));
+            return (w > 0).then_some(w);
+        }
+        let params = params_cache
+            .get_or_insert_with(|| {
+                let mut params: HashMap<String, Value> = HashMap::default();
+                let mut cur = Some(cdef.name.as_str());
+                let mut guard = 0usize;
+                while let Some(cn) = cur {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    let Some(c) = self.module.classes.get(cn) else {
+                        break;
+                    };
+                    for (pname, _) in &c.param_defaults {
+                        if let Some(v) = instance.properties.get(pname) {
+                            params.entry(pname.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                    cur = c.extends.as_deref();
+                }
+                (!params.is_empty()).then_some(params)
+            })
+            .as_ref();
+        if param_dependent && params.is_none() {
+            return None;
+        }
+        let env_opt = params.map(|p| super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: p,
+        });
+        if param_dependent
+            && !dims.iter().all(|d| match d {
+                crate::ast::types::PackedDimension::Range { left, right, .. } => {
+                    super::elaborate::const_eval_i64_with_params_env(left, env_opt.as_ref())
+                        .is_some()
+                        && super::elaborate::const_eval_i64_with_params_env(
+                            right,
+                            env_opt.as_ref(),
+                        )
+                        .is_some()
+                }
+                _ => true,
+            })
+        {
+            return None;
+        }
+        let w = match env_opt {
+            Some(env) => super::elaborate::resolve_type_width_env(
+                decl_dt,
+                Some(&env),
+                Some(&self.module.typedefs),
+            ),
+            None => {
+                super::elaborate::resolve_type_width(decl_dt, None, Some(&self.module.typedefs))
+            }
+        };
+        (w > 0).then_some(w)
     }
 
     /// Shallow copy constructor: clone `src_handle`'s instance (scalar
@@ -101,16 +199,19 @@ impl Simulator {
             for (prop, &(w, max)) in &cd.queue_properties {
                 let s_name = format!("{}#{}", src_handle, prop);
                 let n_name = format!("{}#{}", new_handle, prop);
-                self.module.dynamic_arrays.insert(n_name.clone());
+                if cd.queue_property_names.contains(prop) {
+                    class_metadata!(self.module.queue_vars, insert(n_name.clone()));
+                }
+                class_metadata!(self.module.dynamic_arrays, insert(n_name.clone()));
                 if let Some(&t) = self.module.arrays_2d.get(&s_name) {
-                    self.module.arrays_2d.insert(n_name.clone(), t);
+                    class_metadata!(self.module.arrays_2d, insert(n_name.clone(), t));
                 } else if let Some(t) = self.module.arrays_nd.get(&s_name).cloned() {
-                    self.module.arrays_nd.insert(n_name.clone(), t);
+                    class_metadata!(self.module.arrays_nd, insert(n_name.clone(), t));
                 } else {
-                    self.module.arrays.insert(n_name.clone(), (0, 63, w));
+                    class_metadata!(self.module.arrays, insert(n_name.clone(), (0, 63, w)));
                 }
                 if let Some(m) = max {
-                    self.module.queue_max_sizes.insert(n_name.clone(), m);
+                    class_metadata!(self.module.queue_max_sizes, insert(n_name.clone(), m));
                 }
                 let sz = self.get_queue_size(&s_name);
                 self.set_queue_size(&n_name, sz);
@@ -131,10 +232,10 @@ impl Simulator {
                         if let Some(row) = k.strip_suffix(".size") {
                             let nrow = format!("{}{}", n_name, &row[s_name.len()..]);
                             if self.module.dynamic_arrays.contains(row) {
-                                self.module.dynamic_arrays.insert(nrow.clone());
+                                class_metadata!(self.module.dynamic_arrays, insert(nrow.clone()));
                             }
                             if let Some(&t) = self.module.arrays.get(row) {
-                                self.module.arrays.insert(nrow, t);
+                                class_metadata!(self.module.arrays, insert(nrow, t));
                             }
                         }
                         self.signals.insert(nk, v);
@@ -144,12 +245,16 @@ impl Simulator {
             for (prop, &is_str) in &cd.assoc_properties {
                 let s_pre = format!("{}#{}[", src_handle, prop);
                 let n_name = format!("{}#{}", new_handle, prop);
-                self.module
-                    .associative_arrays
-                    .insert(n_name.clone(), is_str);
-                let widths = &mut self.module.assoc_index_widths;
-                if let Some(&kw) = widths.get(&s_pre[..s_pre.len() - 1]) {
-                    widths.insert(n_name.clone(), kw);
+                class_metadata!(
+                    self.module.associative_arrays,
+                    insert(n_name.clone(), is_str)
+                );
+                if let Some(&kw) = self
+                    .module
+                    .assoc_index_widths
+                    .get(&s_pre[..s_pre.len() - 1])
+                {
+                    class_metadata!(self.module.assoc_index_widths, insert(n_name.clone(), kw));
                 }
                 // §7.4.5: a row that is a queue or dynamic array keeps its
                 // size (`<h>#m[k].size`) and its registration in the copy.
@@ -167,10 +272,10 @@ impl Simulator {
                     if let Some(row) = rest.strip_suffix(".size") {
                         let (srow, nrow) = (format!("{s_pre}{row}"), format!("{n_name}[{row}"));
                         if self.module.dynamic_arrays.contains(&srow) {
-                            self.module.dynamic_arrays.insert(nrow.clone());
+                            class_metadata!(self.module.dynamic_arrays, insert(nrow.clone()));
                         }
                         if let Some(&t) = self.module.arrays.get(&srow) {
-                            self.module.arrays.insert(nrow, t);
+                            class_metadata!(self.module.arrays, insert(nrow, t));
                         }
                     }
                     self.signals.insert(format!("{}[{}", n_name, rest), v);
@@ -188,13 +293,13 @@ impl Simulator {
                 let s_name = format!("{}#{}", src_handle, prop);
                 let n_name = format!("{}#{}", new_handle, prop);
                 if let Some(&t) = self.module.arrays.get(&s_name) {
-                    self.module.arrays.insert(n_name.clone(), t);
+                    class_metadata!(self.module.arrays, insert(n_name.clone(), t));
                 }
                 if let Some(&t) = self.module.arrays_2d.get(&s_name) {
-                    self.module.arrays_2d.insert(n_name.clone(), t);
+                    class_metadata!(self.module.arrays_2d, insert(n_name.clone(), t));
                 }
                 if let Some(t) = self.module.arrays_nd.get(&s_name).cloned() {
-                    self.module.arrays_nd.insert(n_name.clone(), t);
+                    class_metadata!(self.module.arrays_nd, insert(n_name.clone(), t));
                 }
                 for k in self.signals.keys_with_elem_prefix(&format!("{}[", s_name)) {
                     let Some(v) = self.signals.get(&k).cloned() else {
@@ -497,7 +602,27 @@ impl Simulator {
             .map(|(_, d)| d.clone())
     }
 
-    pub(super) fn params_with_class_spec(&mut self) -> Option<HashMap<String, Value>> {
+    /// The design parameters with `spec` (`class_spec_value_params`) laid
+    /// over them, borrowed: copying the design's whole parameter table on
+    /// every evaluation inside a class method cost time linear in the
+    /// design's parameter count (#1276).
+    pub(super) fn spec_param_env<'a>(
+        &'a self,
+        spec: &'a Option<HashMap<String, Value>>,
+    ) -> super::elaborate::ParamEnv<'a> {
+        match spec {
+            Some(top) => super::elaborate::ParamEnv::Overlay {
+                base: &self.module.parameters,
+                top,
+            },
+            None => super::elaborate::ParamEnv::Single(&self.module.parameters),
+        }
+    }
+
+    /// Just the active specialization's value parameters, which
+    /// `spec_param_env` lays over `module.parameters` instead of copying
+    /// every design parameter.
+    pub(super) fn class_spec_value_params(&mut self) -> Option<HashMap<String, Value>> {
         let (base, _) = self.current_spec.clone()?;
         let names: Vec<String> = {
             let cd = self.module.classes.get(&base)?;
@@ -510,13 +635,96 @@ impl Simulator {
         if names.is_empty() {
             return None;
         }
-        let mut m = self.module.parameters.clone();
+        let mut m = HashMap::default();
         for n in names {
             if let Some(v) = self.resolve_value_param_from_spec(&n) {
                 m.insert(n, v);
             }
         }
         Some(m)
+    }
+
+    /// §8.5, §6.20.4: the parameters that size a type written inside a class
+    /// method: the active specialization's value parameters
+    /// (`class_spec_value_params`) plus the class-body constants the packed
+    /// dimensions of `dt` name (`localparam int W = 4;` ...
+    /// `$bits(logic [W-1:0])`), own or inherited. The design parameter map
+    /// holds a class constant only under its class-qualified name, so the
+    /// dimension was dropped and the type came out one bit wide (#1273).
+    pub(super) fn class_type_env(&mut self, dt: &DataType) -> Option<HashMap<String, Value>> {
+        let mut env = self.class_spec_value_params();
+        let Some(Some(ctx)) = self.class_context_stack.last().cloned() else {
+            return env;
+        };
+        let mut names: Vec<String> = Vec::new();
+        Self::type_dim_idents(dt, 0, &mut names);
+        for n in names {
+            if env.as_ref().is_some_and(|m| m.contains_key(&n)) || !self.class_body_const(&ctx, &n)
+            {
+                continue;
+            }
+            let v = self.eval_expr(&super::vpi_model::ident_expr(&n));
+            env.get_or_insert_with(HashMap::default).insert(n, v);
+        }
+        env
+    }
+
+    /// Whether `name` is a body constant (`parameter` / `localparam`, not a
+    /// header parameter) of class `cls` or of a class it extends.
+    fn class_body_const(&self, cls: &str, name: &str) -> bool {
+        let mut cur = self.module.classes.get(cls);
+        let mut depth = 0;
+        while let Some(cd) = cur {
+            if cd.param_defaults.iter().any(|(n, _)| n == name) {
+                return !cd.param_order.iter().any(|p| p == name);
+            }
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            cur = cd.extends.as_ref().and_then(|e| self.module.classes.get(e));
+        }
+        false
+    }
+
+    /// The plain identifiers the packed dimensions of `dt` read.
+    fn type_dim_idents(dt: &DataType, depth: u32, out: &mut Vec<String>) {
+        use crate::ast::types::PackedDimension;
+        if depth > 8 {
+            return;
+        }
+        let dims = |dimensions: &[PackedDimension], out: &mut Vec<String>| {
+            for d in dimensions {
+                if let PackedDimension::Range { left, right, .. } = d {
+                    for e in [left, right] {
+                        Self::walk_operands(e, &mut |x| {
+                            if let ExprKind::Ident(h) = &x.kind
+                                && h.path.len() == 1
+                                && !out.contains(&h.path[0].name.name)
+                            {
+                                out.push(h.path[0].name.name.clone());
+                            }
+                        });
+                    }
+                }
+            }
+        };
+        match dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. } => dims(dimensions, out),
+            DataType::Struct(su) => {
+                for m in &su.members {
+                    Self::type_dim_idents(&m.data_type, depth + 1, out);
+                }
+            }
+            DataType::Enum(et) => {
+                if let Some(bt) = &et.base_type {
+                    Self::type_dim_idents(bt, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Resolve a value parameter `name` against the ACTIVE specialization,
@@ -1876,12 +2084,76 @@ impl Simulator {
                 return Some(ta.clone());
             }
         }
+        if let Some(ta) = self.member_target_type_args(lvalue) {
+            return Some(ta);
+        }
         if let ExprKind::Ident(lh) = &lvalue.kind {
             if let Some(leaf) = lh.path.last() {
                 if let Some(ta) = self.this_property_type_args(&leaf.name.name) {
                     return Some(ta);
                 }
             }
+        }
+        None
+    }
+
+    /// §8.8, §8.25: `obj.m = new` (or `this.m = new`) where the class of
+    /// `obj` declares `C #(args) m;` constructs that specialization, as a
+    /// bare `m = new` in a method of `obj` would. Only where `args` mean the
+    /// same in the running scope: `obj` is `this`, or the declaring class
+    /// has no parameters (a parameterized owner's member specialization is
+    /// `receiver_member_spec`'s).
+    fn member_target_type_args(&self, lvalue: &Expression) -> Option<Vec<Expression>> {
+        let (owner, cn, prop) = self.member_target_decl(lvalue)?;
+        let cd = self.module.classes.get(&cn)?;
+        let is_this = self.this_stack.last().copied().flatten() == Some(owner);
+        if !is_this && self.class_is_parameterized(&cn) {
+            return None;
+        }
+        cd.property_type_args
+            .get(&prop)
+            .filter(|ta| !ta.is_empty())
+            .cloned()
+    }
+
+    /// For a `new` target naming a member through an object (`obj.m`,
+    /// `this.m`): the object, the class in its chain that declares the
+    /// member, and the member's name. `None` for any other target, a null
+    /// object, or a collection member (an element of one is constructed on
+    /// the element path of `exec_stmt_blocking_assign_body`).
+    fn member_target_decl(&self, lvalue: &Expression) -> Option<(usize, String, String)> {
+        let (owner, prop) = match &lvalue.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                (self.eval_handle_expr(expr)?, member.name.as_str())
+            }
+            ExprKind::Ident(h)
+                if h.path.len() == 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                (
+                    self.eval_ident_handle(&h.path[0].name.name)?,
+                    h.path[1].name.name.as_str(),
+                )
+            }
+            _ => return None,
+        };
+        if owner == 0 {
+            return None;
+        }
+        let mut cur = Some(self.heap.get(owner)?.as_ref()?.class_name.clone());
+        for _ in 0..64 {
+            let cn = cur?;
+            let cd = self.module.classes.get(&cn)?;
+            if cd.properties.contains_key(prop) {
+                let coll = cd.array_properties.contains_key(prop)
+                    || cd.array_nd_properties.contains_key(prop)
+                    || cd.queue_properties.contains_key(prop)
+                    || cd.assoc_properties.contains_key(prop);
+                if coll {
+                    return None;
+                }
+                return Some((owner, cn, prop.to_string()));
+            }
+            cur = cd.extends.clone();
         }
         None
     }
@@ -1902,6 +2174,15 @@ impl Simulator {
     /// `this`-instance inheritance chain so a base-class property (e.g.
     /// `uvm_component.event_pool`) resolves from a derived component.
     pub(super) fn this_member_typedef_spec(&self, lvalue: &Expression) -> Option<(String, String)> {
+        // §8.8: `obj.m = new` through another object (or an element of its
+        // member array) declares `m` in `obj`'s class, not in `this`'s.
+        if let Some((owner, cn, prop)) = self.member_target_decl(lvalue)
+            && self.this_stack.last().copied().flatten() != Some(owner)
+            && !self.class_is_parameterized(&cn)
+        {
+            let raw = self.module.classes.get(&cn)?.properties.get(&prop)?.type_name.as_ref()?;
+            return self.resolve_typedef_spec(raw);
+        }
         let leaf = match &lvalue.kind {
             ExprKind::Ident(h) => h.path.last()?.name.name.clone(),
             ExprKind::MemberAccess { member, .. } => member.name.clone(),
@@ -1989,15 +2270,15 @@ impl Simulator {
             // `G#(T) m;`: the arguments resolved through `obj`'s bindings.
             Some(type_args) => {
                 let dt = DataType::TypeReference {
-                    name: crate::ast::types::TypeName {
+                    name: Box::new(crate::ast::types::TypeName {
                         scopes: Vec::new(),
                         name: crate::ast::Identifier {
-                            name: tn,
+                            name: tn.to_string(),
                             span: crate::ast::Span::dummy(),
                         },
                         span: crate::ast::Span::dummy(),
                         bound: Default::default(),
-                    },
+                    }),
                     dimensions: Vec::new(),
                     type_args,
                     span: crate::ast::Span::dummy(),
@@ -2238,6 +2519,10 @@ impl Simulator {
             },
         };
         let class_name_owned = class_def.name.clone();
+        let active_targets_leaf = self
+            .current_spec
+            .as_ref()
+            .is_some_and(|(base, _)| self.class_names_alias(base, &class_name_owned));
         let mut computed_spec = None;
         if self.class_is_parameterized(&class_name_owned) {
             // §8.25.1: two specializations are the SAME when their parameter
@@ -2275,32 +2560,15 @@ impl Simulator {
                 // `test.reg_agent` vs bare `reg_agent` spellings behind
                 // `same_class_declaration`).
                 _ => {
-                    let mut inherited: Option<String> = None;
-                    if let Some((cb, cs)) = &self.current_spec {
-                        let same = if *cb == class_name_owned {
-                            true
-                        } else {
-                            (|| {
-                                let cb2 = cb.split('#').next().unwrap_or(cb);
-                                let cn2 = class_name_owned.split('#').next().unwrap_or(&class_name_owned);
-                                if cb2 == cn2 {
-                                    return true;
-                                }
-                                match (self.module.classes.get(cb2), self.module.classes.get(cn2)) {
-                                    (Some(a), Some(b)) => {
-                                        a.name == b.name
-                                            && a.enclosing == b.enclosing
-                                            && a.declaring_module == b.declaring_module
-                                    }
-                                    _ => false,
-                                }
-                            })()
-                        };
-                        if same && !cs.trim().is_empty() {
-                            inherited = Some(cs.clone());
-                        }
-                    }
-                    inherited.or_else(|| Some(String::new()))
+                    let leaf = class_name_owned
+                        .split('#')
+                        .next()
+                        .unwrap_or(&class_name_owned);
+                    let inherited = self.current_spec.as_ref().filter(|(base, sig)| {
+                        !sig.trim().is_empty()
+                            && self.class_names_alias(base.split('#').next().unwrap_or(base), leaf)
+                    });
+                    Some(inherited.map(|(_, sig)| sig.clone()).unwrap_or_default())
                 }
             };
             if let Some(raw_sig) = raw_sig {
@@ -2353,7 +2621,7 @@ impl Simulator {
             let active = self
                 .current_spec
                 .clone()
-                .filter(|(b, _)| *b == class_name_owned)
+                .filter(|_| active_targets_leaf)
                 .or_else(|| computed_spec.clone());
             active.and_then(|(b, sig)| self.ensure_param_vif_class(&b, &sig))
         };
@@ -2670,7 +2938,7 @@ impl Simulator {
                         instance.properties.insert(key, v);
                         continue;
                     }
-                    instance.properties.insert(key, prop_sig.value.clone());
+                    instance.properties.insert(key, prop_sig.value.to_value());
                 }
             }
             // Bind class VALUE parameters (§8.25): each parameter gets the
@@ -2689,17 +2957,13 @@ impl Simulator {
                 // (`AliasT::get()` where `AliasT` is
                 // `typedef Common#(int,"alpha") AliasT;`): the bare `new()`
                 // carries no type_args, but current_spec holds the bindings.
-                if is_leaf && arg_map.get(pname).is_none() {
-                    let spec_matches = self
-                        .current_spec
-                        .as_ref()
-                        .is_some_and(|(b, _)| *b == class_name_owned);
-                    if spec_matches {
-                        if let Some(v) = self.resolve_value_param_from_spec(pname) {
-                            instance.properties.insert(pname.clone(), v);
-                            continue;
-                        }
-                    }
+                if is_leaf
+                    && active_targets_leaf
+                    && arg_map.get(pname).is_none()
+                    && let Some(v) = self.resolve_value_param_from_spec(pname)
+                {
+                    instance.properties.insert(pname.clone(), v);
+                    continue;
                 }
                 // An ancestor's parameter supplied by the `extends B#(..)`
                 // clause wins over its declared default.
@@ -2740,60 +3004,37 @@ impl Simulator {
         // complete now, after the loop above, so re-resolve those ranges here.
         // With no parameter anywhere on the chain the bindings gathered below
         // are always empty and every property is skipped.
-        let chain_has_params = classes_to_init.iter().any(|c| !c.param_defaults.is_empty());
-        for cdef in classes_to_init.iter().filter(|_| chain_has_params) {
-            for (prop, dt) in &cdef.property_types {
-                let dt = self.class_prop_decl_type(cdef, prop).unwrap_or(dt);
-                let dims = match dt {
-                    DataType::IntegerVector { dimensions, .. } if !dimensions.is_empty() => {
-                        dimensions
+        let scan_prop_widths = classes_to_init
+            .iter()
+            .any(|c| !c.param_defaults.is_empty() || !c.typedef_targets.is_empty());
+        let mut cdef_params: Vec<Option<Option<HashMap<String, Value>>>> =
+            vec![None; classes_to_init.len()];
+        if scan_prop_widths {
+            for (ci, cdef) in classes_to_init.iter().enumerate() {
+                let pcache = &mut cdef_params[ci];
+                for prop in cdef.property_types.keys() {
+                    if cdef.queue_properties.contains_key(prop)
+                        || cdef.array_properties.contains_key(prop)
+                        || cdef.array_nd_properties.contains_key(prop)
+                        || cdef.assoc_properties.contains_key(prop)
+                    {
+                        continue;
                     }
-                    DataType::Implicit { dimensions, .. } if !dimensions.is_empty() => dimensions,
-                    _ => continue,
-                };
-                // Only ranges that are NOT constant on their own can move with
-                // a parameter; a literal range already elaborated correctly.
-                let param_dependent = dims.iter().any(|d| {
-                    matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
-                        if super::elaborate::const_eval_i64_with_params(left, None).is_none()
-                            || super::elaborate::const_eval_i64_with_params(right, None).is_none())
-                });
-                if !param_dependent {
-                    continue;
-                }
-                // Bindings visible to this declaring class, leaf first so a
-                // derived class's parameter shadows an ancestor's.
-                let mut params: HashMap<String, Value> = HashMap::default();
-                let mut cur = Some(cdef.name.clone());
-                let mut seen: HashSet<String> = HashSet::default();
-                while let Some(cn) = cur {
-                    if !seen.insert(cn.clone()) {
-                        break;
-                    }
-                    let Some(c) = self.module.classes.get(&cn) else {
-                        break;
+                    let Some(w) =
+                        self.resolve_prop_packed_width(cdef, prop, &instance, pcache)
+                    else {
+                        continue;
                     };
-                    for (pname, _) in &c.param_defaults {
-                        if let Some(v) = instance.properties.get(pname) {
-                            params.entry(pname.clone()).or_insert_with(|| v.clone());
+                    if let Some(v) = instance.properties.get_mut(prop) {
+                        if !v.is_real && v.width != w {
+                            *v = v.clone().resize(w);
                         }
-                    }
-                    cur = c.extends.clone();
-                }
-                if params.is_empty() {
-                    continue;
-                }
-                let w = super::elaborate::resolve_type_width(
-                    dt,
-                    Some(&params),
-                    Some(&self.module.typedefs),
-                );
-                if w == 0 {
-                    continue;
-                }
-                if let Some(v) = instance.properties.get_mut(prop) {
-                    if !v.is_real && v.width != w {
-                        *v = v.clone().resize(w);
+                    } else if let Some(v) =
+                        instance.properties.get_mut(&format!("{}::{}", cdef.name, prop))
+                    {
+                        if !v.is_real && v.width != w {
+                            *v = v.clone().resize(w);
+                        }
                     }
                 }
             }
@@ -2802,14 +3043,15 @@ impl Simulator {
         // instance-scoped name `<handle>#<member>` so the existing
         // signal-keyed assoc machinery gives each instance its own map.
         let mut hidden_collections: HashSet<&str> = HashSet::default();
-        for cdef in classes_to_init {
+        for (ci, cdef) in classes_to_init.iter().enumerate() {
             for (prop, &is_str) in &cdef.assoc_properties {
                 if hidden_collections.contains(prop.as_str()) {
                     continue;
                 }
-                self.module
-                    .associative_arrays
-                    .insert(format!("{}#{}", handle, prop), is_str);
+                class_metadata!(
+                    self.module.associative_arrays,
+                    insert(format!("{}#{}", handle, prop), is_str)
+                );
             }
             // §8.25: a key sized by a class parameter takes this object's
             // specialization, not the default `assoc_index_props` holds.
@@ -2819,9 +3061,10 @@ impl Simulator {
                 }
                 if let Some(kw) = self.param_sized_key_width(kdt, &instance, &classes_to_init) {
                     let signed = cdef.assoc_index_props.get(prop).is_some_and(|&(_, s)| s);
-                    self.module
-                        .assoc_index_widths
-                        .insert(format!("{}#{}", handle, prop), (kw, signed));
+                    class_metadata!(
+                        self.module.assoc_index_widths,
+                        insert(format!("{}#{}", handle, prop), (kw, signed))
+                    );
                 }
             }
             // Per-instance queue / dynamic-array members. Register the instance-
@@ -2832,6 +3075,12 @@ impl Simulator {
                 if hidden_collections.contains(prop.as_str()) {
                     continue;
                 }
+                let width = if scan_prop_widths {
+                    self.resolve_prop_packed_width(cdef, prop, &instance, &mut cdef_params[ci])
+                        .unwrap_or(width)
+                } else {
+                    width
+                };
                 let scoped = format!("{}#{}", handle, prop);
                 if cdef.property_types.get(prop).is_some_and(|dt| {
                     matches!(
@@ -2839,20 +3088,52 @@ impl Simulator {
                         DataType::IntegerAtom { .. } | DataType::IntegerVector { .. }
                     ) && super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types)
                 }) {
-                    self.signed_class_colls.insert(scoped.clone());
+                    class_metadata!(self.signed_class_colls, insert(scoped.clone()));
                 }
-                self.module.dynamic_arrays.insert(scoped.clone());
-                // The object is not on the heap yet: its value parameters
-                // are read from the instance being built.
-                let mut overrides: HashMap<String, Value> = HashMap::default();
-                for (pn, _) in &cdef.param_defaults {
-                    if let Some(v) = instance.properties.get(pn) {
-                        overrides.insert(pn.clone(), v.clone());
+                if cdef.queue_property_names.contains(prop) {
+                    class_metadata!(self.module.queue_vars, insert(scoped.clone()));
+                }
+                class_metadata!(self.module.dynamic_arrays, insert(scoped.clone()));
+                if cdef.dynamic_tail_properties.contains_key(prop) {
+                    // The object is not on the heap yet: its value parameters
+                    // are read from the instance being built.
+                    let mut overrides: HashMap<String, Value> = HashMap::default();
+                    for (pn, _) in &cdef.param_defaults {
+                        if let Some(v) = instance.properties.get(pn) {
+                            overrides.insert(pn.clone(), v.clone());
+                        }
                     }
+                    self.register_dyn_member_shape(cdef, &overrides, prop, &scoped, width);
+                } else {
+                    class_metadata!(self.module.arrays, insert(scoped.clone(), (0, 63, width)));
                 }
-                self.register_dyn_member_shape(cdef, &overrides, prop, &scoped, width);
-                if let Some(m) = max {
-                    self.module.queue_max_sizes.insert(scoped.clone(), m);
+                let capacity = cdef
+                    .queue_property_bounds
+                    .get(prop)
+                    .and_then(|bound| {
+                        let mut bindings: HashMap<String, Value> = HashMap::default();
+                        for (name, _) in &cdef.param_defaults {
+                            if let Some(value) = ancestor_value_args
+                                .get(&cdef.name)
+                                .and_then(|args| args.get(name))
+                                .or_else(|| instance.properties.get(name))
+                            {
+                                bindings.insert(name.clone(), value.clone());
+                            }
+                        }
+                        let env = super::elaborate::ParamEnv::Overlay {
+                            base: &self.module.parameters,
+                            top: &bindings,
+                        };
+                        super::elaborate::const_eval_i64_with_params_env(bound, Some(&env))
+                            .and_then(Self::bounded_queue_capacity)
+                    })
+                    .or(max);
+                if let Some(capacity) = capacity {
+                    class_metadata!(
+                        self.module.queue_max_sizes,
+                        insert(scoped.clone(), capacity)
+                    );
                 }
                 self.set_queue_size(&scoped, 0);
             }
@@ -2863,6 +3144,12 @@ impl Simulator {
                 if hidden_collections.contains(prop.as_str()) {
                     continue;
                 }
+                let width = if scan_prop_widths {
+                    self.resolve_prop_packed_width(cdef, prop, &instance, &mut cdef_params[ci])
+                        .unwrap_or(width)
+                } else {
+                    width
+                };
                 let scoped = format!("{}#{}", handle, prop);
                 // §8.25: sized by a value parameter — this object's size.
                 let (lo, hi) = match cdef
@@ -2873,7 +3160,7 @@ impl Simulator {
                     Some(sh) if sh.len() == 1 => sh[0],
                     _ => (lo, hi),
                 };
-                self.module.arrays.insert(scoped.clone(), (lo, hi, width));
+                class_metadata!(self.module.arrays, insert(scoped.clone(), (lo, hi, width)));
                 self.note_member_decl_dims(cdef, prop, &scoped);
                 // §6.8, §7.4: each element starts at its type's default — x
                 // for a 4-state element; an unpacked-struct element as its
@@ -2881,8 +3168,26 @@ impl Simulator {
                 // An unpacked-struct element keeps its member cells in the
                 // instance (`sta[1].f`), where member reads and writes go.
                 let (fill, elem_su) = self.class_array_elem_fill(cdef, prop, width);
+                // Consecutive scalar elements share the same key prefix.
+                // Keep their Values in the existing dense run while preserving
+                // every indexed cell, its declared width and its typed default.
+                let dense = elem_su.is_none() && lo < hi && (0..1_000_000_000).contains(&lo);
+                if dense {
+                    self.signals.register_element_run(&scoped, false);
+                }
+                // Width ranges use the same canonical indices as dense values.
+                let shared_width = dense && hi < 1_000_000_000;
+                if shared_width {
+                    self.widths.declare_fixed(&scoped, lo as u64, hi as u64, width);
+                }
+                let mut elem = String::with_capacity(scoped.len() + 12);
+                elem.push_str(&scoped);
+                elem.push('[');
+                let elem_pfx = elem.len();
                 for i in lo..=hi {
-                    let elem = format!("{}[{}]", scoped, i);
+                    elem.truncate(elem_pfx);
+                    Self::push_i64(&mut elem, i);
+                    elem.push(']');
                     if let Some(su) = &elem_su {
                         let mut cells = Vec::new();
                         self.struct_leaf_plain_defaults(
@@ -2895,8 +3200,10 @@ impl Simulator {
                             instance.properties.insert(k, v);
                         }
                     }
+                    if !shared_width {
+                        self.widths.insert(elem.clone(), width);
+                    }
                     self.signals.insert(elem.clone(), fill.clone());
-                    self.widths.insert(elem, width);
                 }
             }
             // Per-instance MULTI-dim fixed array members (`test_t foo[0:3][0:7]`):
@@ -2907,6 +3214,12 @@ impl Simulator {
                 if hidden_collections.contains(prop.as_str()) {
                     continue;
                 }
+                let width = if scan_prop_widths {
+                    self.resolve_prop_packed_width(cdef, prop, &instance, &mut cdef_params[ci])
+                        .unwrap_or(*width)
+                } else {
+                    *width
+                };
                 let scoped = format!("{}#{}", handle, prop);
                 // §8.25: sized by a value parameter — this object's shape.
                 let own_shape = cdef
@@ -2917,17 +3230,19 @@ impl Simulator {
                 let shape = own_shape.as_ref().unwrap_or(shape);
                 self.note_member_decl_dims(cdef, prop, &scoped);
                 if shape.len() == 2 {
-                    self.module
-                        .arrays_2d
-                        .insert(scoped.clone(), (shape[0], shape[1], *width));
+                    class_metadata!(
+                        self.module.arrays_2d,
+                        insert(scoped.clone(), (shape[0], shape[1], width))
+                    );
                 } else {
-                    self.module
-                        .arrays_nd
-                        .insert(scoped.clone(), (shape.clone(), *width));
+                    class_metadata!(
+                        self.module.arrays_nd,
+                        insert(scoped.clone(), (shape.clone(), width))
+                    );
                 }
                 let total: i64 = shape.iter().map(|&(lo, hi)| (hi - lo + 1).max(0)).product();
                 // §6.8, §7.4: x for a 4-state element type (see above).
-                let (fill, elem_su) = self.class_array_elem_fill(cdef, prop, *width);
+                let (fill, elem_su) = self.class_array_elem_fill(cdef, prop, width);
                 if total > 0 && total <= 65536 {
                     let mut idx: Vec<i64> = shape.iter().map(|d| d.0).collect();
                     'fill: loop {
@@ -2943,7 +3258,7 @@ impl Simulator {
                                 instance.properties.insert(k, v);
                             }
                         }
-                        self.widths.insert(name.clone(), *width);
+                        self.widths.insert(name.clone(), width);
                         self.signals.insert(name, fill.clone());
                         let mut k = shape.len();
                         loop {
@@ -2974,10 +3289,6 @@ impl Simulator {
         // (e.g. `component_registry#(type T, string Tname)` — type first),
         // so look each type param up by NAME in `arg_map` (which maps args by
         // `param_order` slot, or by kind for the recovered named form §8.26).
-        let spec_targets_this = self
-            .current_spec
-            .as_ref()
-            .is_some_and(|(b, _)| *b == class_name_owned);
         for tp_name in class_def.type_param_names.iter() {
             let mut bound: Option<String> = None;
             if let Some(ta) = arg_map.get(tp_name) {
@@ -3026,7 +3337,7 @@ impl Simulator {
                             .unwrap_or(concrete),
                     );
                 }
-            } else if spec_targets_this {
+            } else if active_targets_leaf {
                 // No explicit type_args carried this param, but the active
                 // specialization (`current_spec`) targets THIS class —
                 // resolve the type param from it. This covers
@@ -3097,8 +3408,8 @@ impl Simulator {
                 .split('#')
                 .next()
                 .unwrap_or(&class_name_owned);
-            if b == c_base {
-                instance.spec = Some((b.clone(), sig.clone()));
+            if active_targets_leaf || b == c_base {
+                instance.spec = Some((c_base.to_string(), sig.clone()));
             } else if self.class_extends(b, c_base) {
                 if let Some(anc_sig) = self.ancestor_spec(b, sig, c_base) {
                     let anc_sig = self.canonicalize_spec_sig(c_base, &anc_sig);
@@ -3178,8 +3489,8 @@ impl Simulator {
                     .unwrap_or(sig.width)
                     .max(1);
                 let scoped = format!("{}#{}", handle, prop);
-                self.module.dynamic_arrays.insert(scoped.clone());
-                self.module.arrays.insert(scoped.clone(), (0, 63, w));
+                class_metadata!(self.module.dynamic_arrays, insert(scoped.clone()));
+                class_metadata!(self.module.arrays, insert(scoped.clone(), (0, 63, w)));
                 self.set_queue_size(&scoped, 0);
             }
         }
@@ -3244,7 +3555,7 @@ impl Simulator {
                 let raw = self.eval_expr_ctx(&init, w);
                 let two_state =
                     super::elaborate::is_type_two_state_resolved(&mdt, &self.module.typedef_types);
-                let is_real = super::elaborate::is_type_real(&mdt);
+                let is_real = self.dt_is_real(&mdt);
                 let signed = self.type_is_signed_concrete(&mdt);
                 let v = Self::fit_local_decl_init(raw, w, &mdt, two_state, is_real, signed);
                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
@@ -3598,6 +3909,10 @@ impl Simulator {
                     }
                     if let (Some(v), Some(arg)) = (&val, args.first()) {
                         self.mbx_assign_delivered(arg, v, method_name == "get");
+                    } else if method_name == "get"
+                        && let Some(v) = &val
+                    {
+                        self.discard_mailbox_pattern(v);
                     }
                     // A consuming `get` frees a slot — admit a parked producer.
                     if method_name == "get" {
@@ -3636,6 +3951,10 @@ impl Simulator {
                             self.admit_mailbox_put_waiter(handle);
                         }
                         return Value::from_u64(1, 32);
+                    } else if method_name == "try_get"
+                        && let Some(v) = &val
+                    {
+                        self.discard_mailbox_pattern(v);
                     }
                     return Value::zero(32);
                 }

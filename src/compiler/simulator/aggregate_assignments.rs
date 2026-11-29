@@ -100,10 +100,144 @@ impl Simulator {
         true
     }
 
+    /// §7.6, §10.9.1, §10.10: a class member's fixed-size row lives in
+    /// the object's indexed leaf cells, including under a queue or dynamic
+    /// outer dimension. Snapshot the RHS before changing any destination.
+    pub(super) fn assign_class_scalar_row(&mut self, lhs: &Expression, rhs: &Expression) -> bool {
+        if self.module.arrays_2d.is_empty() || self.no_class_objects() {
+            return false;
+        }
+        if !matches!(&lhs.kind, ExprKind::Index { .. })
+            && !matches!(&lhs.kind, ExprKind::Ident(h) if h.path.last().is_some_and(|p| !p.selects.is_empty()))
+        {
+            return false;
+        }
+        let (base, selects) = Self::split_row_selects(lhs);
+        let [index] = selects.as_slice() else {
+            return false;
+        };
+        let Some(name) = self.expr_assoc_name(&base) else {
+            return false;
+        };
+        if Self::class_storage_owner(&name).is_none() {
+            return false;
+        }
+        let Some(&(outer, inner, width)) = self.module.arrays_2d.get(&name) else {
+            return false;
+        };
+        let Some(dt) = self.class_member_coll_type(&name).cloned() else {
+            return false;
+        };
+        if self.unpacked_struct_of(&dt).is_some() {
+            return false;
+        }
+        // A dynamic dimension may be omitted from the declared bounds.
+        let (left, right) = self
+            .unpacked_decl_dims_of(&name)
+            .and_then(|d| d.last().copied())
+            .unwrap_or(inner);
+        let mut positions: Vec<_> = (inner.0..=inner.1).collect();
+        if left > right {
+            positions.reverse();
+        }
+        let values: Vec<(i64, Value)> = match &self.unpacked_pattern(rhs).kind {
+            ExprKind::AssignmentPattern(items) => {
+                // §11.4.12.1: the operands of a replication are evaluated
+                // once, however many elements the copies fill, so
+                // `k.a[0] = '{2{f()}}` calls `f` once. The copies are the
+                // operand itself, so each operand is evaluated at its first
+                // element, in the row's element type, and that value is
+                // stored in the others.
+                let replicated: Vec<*const Expression> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        AssignmentPatternItem::Ordered(e) => match &e.kind {
+                            ExprKind::Replication { exprs, .. } => Some(exprs),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|e| e as *const Expression)
+                    .collect();
+                let mut once: Vec<(*const Expression, Value)> = Vec::new();
+                let items = self.pattern_elems_for_type(items, &positions, &dt);
+                positions
+                    .into_iter()
+                    .zip(items)
+                    .filter_map(|(j, item)| {
+                        let item = item?;
+                        let key = item as *const Expression;
+                        if !replicated.contains(&key) {
+                            return Some((j, self.eval_pattern_leaf_value(&dt, item, Some(width))));
+                        }
+                        if let Some((_, v)) = once.iter().find(|(k, _)| *k == key) {
+                            return Some((j, v.clone()));
+                        }
+                        let v = self.eval_pattern_leaf_value(&dt, item, Some(width));
+                        once.push((key, v.clone()));
+                        Some((j, v))
+                    })
+                    .collect()
+            }
+            kind => {
+                let vals = if let ExprKind::Concatenation(items) = kind {
+                    self.unpacked_concat_operand_values(items.iter().collect(), true, None)
+                } else if let Some((src, suffixes, _)) = self.nd_array_operand(rhs) {
+                    suffixes
+                        .iter()
+                        .map(|s| {
+                            self.get_signal_value_by_name(&format!("{src}{s}"))
+                                .unwrap_or_else(|| Value::new(width))
+                        })
+                        .collect()
+                } else {
+                    return false;
+                };
+                let ty = self.resolve_dt_ref(&dt);
+                let real = self.dt_is_real(&dt);
+                let signed = self.type_is_signed_concrete(&dt);
+                let two_state =
+                    super::elaborate::is_type_two_state_resolved(&dt, &self.module.typedef_types);
+                positions
+                    .into_iter()
+                    .zip(vals)
+                    .map(|(j, v)| {
+                        (
+                            j,
+                            Self::fit_local_decl_init(v, width, ty, two_state, real, signed),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        let dynamic = self.module.dynamic_arrays.contains(&name);
+        let hi = if dynamic {
+            self.get_queue_size(&name) as i64 - 1
+        } else {
+            outer.1
+        };
+        self.dollar_bound.push(hi);
+        let selected = self.eval_expr(index);
+        self.dollar_bound.pop();
+        let i = if dynamic && self.is_queue_store(&name) {
+            self.prepare_sequence_write(&name, &selected)
+        } else {
+            let low = if dynamic { 0 } else { outer.0 };
+            selected.to_index().filter(|i| (low..=hi).contains(i))
+        };
+        if let Some(i) = i {
+            for (j, value) in values {
+                self.set_signal_value_by_name(&format!("{name}[{i}][{j}]"), value);
+            }
+        }
+        true
+    }
+
     /// `c.m[1]` / `c.m[1][2]` (either parse shape) as the unselected member
     /// expression and its index selects, outermost first. Range selects and
     /// anything else come back whole, with no selects.
-    fn split_row_selects(e: &Expression) -> (Expression, Vec<Expression>) {
+    pub(super) fn split_row_selects(e: &Expression) -> (Expression, Vec<Expression>) {
         let is_range =
             |x: &Expression| matches!(x.kind, ExprKind::Range(..) | ExprKind::RangeSelect { .. });
         let mut sels: Vec<Expression> = Vec::new();
@@ -250,8 +384,25 @@ impl Simulator {
             if exprs.is_empty() {
                 return false;
             }
+            let ragged = self.coll_shape_at(&scoped).is_some_and(|(shape, depth)| {
+                matches!(shape.dims.get(depth + 1), Some(Dim::Dyn | Dim::Queue))
+            });
+            let elem_dt = self.class_member_coll_type(&scoped).cloned();
+            let struct_elem = elem_dt.as_ref().filter(|dt| {
+                matches!(
+                    self.resolve_dt_ref(dt),
+                    DataType::Struct(su) if Self::spreads_member_wise(su)
+                )
+            });
             for (i, e) in exprs.iter().enumerate() {
-                self.pattern_leaf_at_elem_width(&format!("{}[{}]", scoped, i), e, ew);
+                let elem = format!("{scoped}[{i}]");
+                if ragged {
+                    self.queue_store_elem(&scoped, &elem, e);
+                } else if let Some(dt) = struct_elem {
+                    self.assign_pattern_or_leaf(&elem, dt, e);
+                } else {
+                    self.pattern_leaf_at_elem_width(&elem, e, ew);
+                }
             }
             self.set_queue_size(&scoped, exprs.len() as u64);
             return true;
@@ -293,8 +444,20 @@ impl Simulator {
             return true;
         }
         let exprs = self.pattern_ordered(items);
+        let elem_dt = self.class_member_coll_type(key).cloned();
+        let struct_elem = elem_dt.as_ref().filter(|dt| {
+            matches!(
+                self.resolve_dt_ref(dt),
+                DataType::Struct(su) if Self::spreads_member_wise(su)
+            )
+        });
         for (i, e) in exprs.iter().enumerate() {
-            self.pattern_leaf_at_elem_width(&format!("{}[{}]", key, i), e, w);
+            let elem = format!("{}[{}]", key, i);
+            if let Some(dt) = struct_elem {
+                self.assign_pattern_or_leaf(&elem, dt, e);
+            } else {
+                self.pattern_leaf_at_elem_width(&elem, e, w);
+            }
         }
         self.set_queue_size(key, exprs.len() as u64);
         true
@@ -316,7 +479,7 @@ impl Simulator {
         {
             self.signals.remove(&k);
         }
-        self.class_assoc_defaults.remove(scoped);
+        class_metadata!(self.class_assoc_defaults, remove(scoped));
         let elem_dt = self
             .class_member_coll_type(scoped)
             .cloned()
@@ -344,7 +507,7 @@ impl Simulator {
                             &self.module.typedef_types,
                         );
                     }
-                    self.class_assoc_defaults.insert(scoped.to_string(), v);
+                    class_metadata!(self.class_assoc_defaults, insert(scoped.to_string(), v));
                 }
                 continue;
             }
@@ -417,8 +580,15 @@ impl Simulator {
             // member values survived an assignment that should overwrite
             // everything. Re-enter the spread with a synthetic default item.
             if Self::spreads_member_wise(&su) {
-                let synthetic = [AssignmentPatternItem::Default(e.clone())];
                 self.pattern_nba_leaves = capture;
+                // §7.2, §10.9.2: a whole struct of this type (a variable, an
+                // element of an array of them) is the element's value: its
+                // members are copied one by one, read now. Spread as a
+                // default, each member received the whole struct.
+                if self.assign_whole_struct_item(target, &su, e) {
+                    return;
+                }
+                let synthetic = [AssignmentPatternItem::Default(e.clone())];
                 self.assign_pattern_into_struct(target, &su, &synthetic);
                 return;
             }
@@ -432,6 +602,50 @@ impl Simulator {
         } else {
             self.write_pattern_leaf(target, value);
         }
+    }
+
+    /// Copy the whole unpacked struct `e` (of type `su`, with leaves of its
+    /// own: a design or frame variable, an element of an array of them) to
+    /// the struct element `target`, every member read before any is
+    /// written. False, with nothing read, when `e` is no such struct.
+    fn assign_whole_struct_item(
+        &mut self,
+        target: &str,
+        su: &crate::ast::types::StructUnionType,
+        e: &Expression,
+    ) -> bool {
+        let e = Self::unparen(e);
+        if !matches!(
+            e.kind,
+            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::MemberAccess { .. }
+        ) || !Self::cond_expr_is_effect_free(e, false)
+        {
+            return false;
+        }
+        let capture = self.pattern_nba_leaves.take();
+        let src = self
+            .flat_member_name(e)
+            .filter(|flat| self.struct_storage_exists(flat, su));
+        let Some(src) = src else {
+            self.pattern_nba_leaves = capture;
+            return false;
+        };
+        let mut leaves = Vec::new();
+        self.unpacked_struct_leaves(target, e, su, 0, &mut leaves);
+        let values: Vec<(String, Option<Value>)> = leaves
+            .into_iter()
+            .map(|(key, _, _, _)| {
+                let v = self.get_signal_value_by_name(&format!("{src}{}", &key[target.len()..]));
+                (key, v)
+            })
+            .collect();
+        self.pattern_nba_leaves = capture;
+        for (key, v) in values {
+            if let Some(v) = v {
+                self.write_pattern_leaf(&key, v);
+            }
+        }
+        true
     }
 
     /// §10.4.2: collect target writes only; RHS function side effects remain
@@ -553,12 +767,13 @@ impl Simulator {
             ExprKind::AssignmentPattern(items) => {
                 if is_assoc {
                     self.eval_builtin_method(name, "delete", &[]);
-                    self.module.assoc_defaults.remove(name);
+                    class_metadata!(self.module.assoc_defaults, remove(name));
                     for item in items {
                         if let AssignmentPatternItem::Default(d) = item {
-                            self.module
-                                .assoc_defaults
-                                .insert(name.to_string(), d.clone());
+                            class_metadata!(
+                                self.module.assoc_defaults,
+                                insert(name.to_string(), d.clone())
+                            );
                             continue;
                         }
                         let Some(k) = self.array_pattern_key(item) else {
@@ -594,16 +809,8 @@ impl Simulator {
                 if self.assign_struct_concat(name, exprs.iter().collect()) {
                     return true;
                 }
-                let mut flat: Vec<&Expression> = exprs.iter().collect();
-                while let Some(i) = flat
-                    .iter()
-                    .position(|x| matches!(x.kind, ExprKind::Concatenation(_)))
-                {
-                    if let ExprKind::Concatenation(c) = &flat.remove(i).kind {
-                        flat.splice(i..i, c);
-                    }
-                }
-                let vals = self.unpacked_concat_operand_values(flat);
+                let expand_rows = self.concat_has_non_array_elements(name);
+                let vals = self.unpacked_concat_operand_values(exprs.iter().collect(), expand_rows, None);
                 self.set_queue_size(name, vals.len() as u64);
                 for (i, v) in vals.into_iter().enumerate() {
                     let v = self.fit_queue_push_elem(name, v);
@@ -772,9 +979,10 @@ impl Simulator {
         let snap = Self::RET_ASSOC_SNAP;
         if src != snap {
             let is_str = self.is_string_keyed_array(src);
-            self.module
-                .associative_arrays
-                .insert(snap.to_string(), is_str);
+            class_metadata!(
+                self.module.associative_arrays,
+                insert(snap.to_string(), is_str)
+            );
             self.copy_assoc_entries(snap, src);
         }
         self.pending_ret_collection = Some(snap.to_string());
@@ -831,7 +1039,7 @@ impl Simulator {
             self.signals.insert(k, v);
         }
         if let Some(d) = self.module.assoc_defaults.get(src).cloned() {
-            self.module.assoc_defaults.insert(dst.to_string(), d);
+            class_metadata!(self.module.assoc_defaults, insert(dst.to_string(), d));
         }
         if any {
             self.mark_struct_coll_owner_present(dst);
@@ -967,14 +1175,56 @@ impl Simulator {
         items: &[AssignmentPatternItem],
         depth: usize,
     ) {
+        let is_member = |n: &str| {
+            su.members
+                .iter()
+                .any(|m| m.declarators.iter().any(|md| md.name.name == n))
+        };
         for (mname, mdt, dims, e, explicit) in self.bind_struct_pattern_items(su, items) {
-            let Some(e) = e else {
+            // §10.9.1, §10.9.2: a fixed unpacked-array member takes a pattern
+            // element by element, and a value reached through a type key of
+            // its element type (the last one written, before `default:`) or
+            // through `default:` is a value of each element. Assigned whole,
+            // neither wrote any element.
+            let fixed_lists = (!dims.is_empty() && Self::coll_kind_of(&dims).is_none())
+                .then(|| self.member_dim_indices(&dims))
+                .flatten();
+            let whole_item = items.iter().any(|it| match it {
+                AssignmentPatternItem::Named(id, _) => id.name == mname,
+                AssignmentPatternItem::Ordered(_) => true,
+                _ => false,
+            });
+            let mut elem_key = None;
+            if fixed_lists.is_some() && !whole_item {
+                for it in items.iter().rev() {
+                    let member_key =
+                        matches!(it, AssignmentPatternItem::Named(id, _) if is_member(&id.name));
+                    if !member_key
+                        && let Some((key_dt, v)) = self.array_pattern_type_key(it)
+                        && self.pattern_type_matches(&mdt, &key_dt)
+                    {
+                        elem_key = Some(v);
+                        break;
+                    }
+                }
+            }
+            let Some(e) = elem_key.or(e) else {
                 continue;
             };
             if !explicit && dims.len() == 1 && Self::coll_kind_of(&dims).is_some() {
                 continue;
             }
             let lhs = Self::append_member_expr(lvalue, &mname);
+            if let Some(lists) = &fixed_lists
+                && (!whole_item
+                    || matches!(
+                        self.unpacked_pattern(e).kind,
+                        ExprKind::AssignmentPattern(_)
+                    ))
+            {
+                self.assign_class_member_elems(stmt, &lhs, &mdt, lists, e);
+                continue;
+            }
             if dims.is_empty()
                 && depth < 8
                 && let Some(inner) = self.unpacked_struct_of(&mdt)
@@ -996,6 +1246,42 @@ impl Simulator {
         }
     }
 
+    /// The elements of the fixed unpacked-array member `lhs` of a class
+    /// struct property, indexed by `lists` (one index list per dimension),
+    /// take `e`: a pattern spreads over the outermost dimension (its type
+    /// keys matching `elem_dt` at the last one) and anything else is the
+    /// value of every element.
+    fn assign_class_member_elems(
+        &mut self,
+        stmt: &Statement,
+        lhs: &Expression,
+        elem_dt: &DataType,
+        lists: &[Vec<i64>],
+        e: &Expression,
+    ) {
+        let Some((indices, rest)) = lists.split_first() else {
+            self.exec_stmt_blocking_assign_body(stmt, lhs, e);
+            return;
+        };
+        let items: Vec<Option<Expression>> = match &self.unpacked_pattern(e).kind {
+            ExprKind::AssignmentPattern(items) => {
+                let elems = if rest.is_empty() {
+                    self.pattern_elems_for_type(items, indices, elem_dt)
+                } else {
+                    self.pattern_elems(items, indices)
+                };
+                elems.into_iter().map(|x| x.cloned()).collect()
+            }
+            _ => vec![Some(e.clone()); indices.len()],
+        };
+        for (&i, item) in indices.iter().zip(items) {
+            if let Some(item) = item {
+                let elem = Self::index_expr(lhs, i);
+                self.assign_class_member_elems(stmt, &elem, elem_dt, rest, &item);
+            }
+        }
+    }
+
     /// §10.9.2: bind the items of an assignment pattern to the members of
     /// the unpacked struct `su` — `name:` items by member name, bare items
     /// by position, `type:` items by member type, `default:` for the rest.
@@ -1014,53 +1300,50 @@ impl Simulator {
         Option<&'a Expression>,
         bool,
     )> {
-        let members: Vec<(String, DataType, Vec<crate::ast::types::UnpackedDimension>)> = su
-            .members
-            .iter()
-            .flat_map(|m| {
-                m.declarators.iter().map(move |md| {
-                    (
-                        md.name.name.clone(),
-                        m.data_type.clone(),
-                        md.dimensions.clone(),
-                    )
-                })
-            })
-            .collect();
+        let mut members = Vec::new();
+        for m in &su.members {
+            for md in &m.declarators {
+                members.push((
+                    md.name.name.clone(),
+                    m.data_type.clone(),
+                    self.member_dims(&m.data_type, &md.dimensions).into_owned(),
+                ));
+            }
+        }
 
-        let mut by_name: Vec<Option<&'a Expression>> = vec![None; members.len()];
+        let mut by_member: Vec<Option<&'a Expression>> = vec![None; members.len()];
+        let mut by_type: Vec<Option<&'a Expression>> = vec![None; members.len()];
         let mut ordered: Vec<&'a Expression> = Vec::new();
         let mut default: Option<&'a Expression> = None;
         for item in items {
             match item {
-                AssignmentPatternItem::Named(id, e) => {
+                AssignmentPatternItem::Named(id, e)
+                    if members.iter().any(|(n, _, _)| *n == id.name) =>
+                {
                     if let Some(i) = members.iter().position(|(n, _, _)| *n == id.name) {
-                        by_name[i] = Some(e);
-                    } else if <Self as crate::compiler::packed_assignment_pattern_plan::PatternTypeResolver>::is_type_name(
-                        self, &id.name,
-                    ) {
-                        // A `name:` key naming no member but a type is a
-                        // type key (§10.9.2).
-                        let key_dt = crate::compiler::packed_assignment_pattern_plan::type_ref(&id.name);
-                        for (i, (_, mdt, _)) in members.iter().enumerate() {
-                            if by_name[i].is_none() && self.pattern_type_matches(mdt, &key_dt) {
-                                by_name[i] = Some(e);
-                            }
-                        }
+                        by_member[i] = Some(e);
                     }
                 }
                 AssignmentPatternItem::Default(e) => default = Some(e),
                 AssignmentPatternItem::Ordered(e) => ordered.push(e),
-                // §10.9.2 `type:value` — binds every member of that type. A
-                // `name:` key still wins over it, and `default:` fills the rest.
-                AssignmentPatternItem::Typed(key_dt, e) => {
-                    for (i, (_, mdt, _)) in members.iter().enumerate() {
-                        if by_name[i].is_none() && self.pattern_type_matches(mdt, key_dt) {
-                            by_name[i] = Some(e);
+                _ => {
+                    // §10.9.2 `type:value` — binds every member of that type
+                    // (last matching type key wins); a member-name key still
+                    // wins over it, and `default:` fills the rest.
+                    if let Some((key_dt, e)) = self.array_pattern_type_key(item) {
+                        for (i, (_, mdt, dims)) in members.iter().enumerate() {
+                            if dims.is_empty() && self.pattern_type_matches(mdt, &key_dt) {
+                                by_type[i] = Some(e);
+                            } else if !dims.is_empty()
+                                && self.member_dim_indices(dims).is_some_and(|lists| {
+                                    self.pattern_subarray_matches(mdt, &lists, &key_dt)
+                                })
+                            {
+                                by_type[i] = Some(e);
+                            }
                         }
                     }
                 }
-                _ => {}
             }
         }
 
@@ -1072,7 +1355,9 @@ impl Simulator {
             .into_iter()
             .enumerate()
             .map(|(i, (mname, mdt, dims))| {
-                let explicit = by_name[i].or_else(|| ordered.get(i).copied());
+                let explicit = by_member[i]
+                    .or(by_type[i])
+                    .or_else(|| ordered.get(i).copied());
                 let e = explicit.or(default);
                 (mname, mdt, dims, e, explicit.is_some())
             })
@@ -1116,22 +1401,137 @@ impl Simulator {
         su: &crate::ast::types::StructUnionType,
         items: &[AssignmentPatternItem],
     ) {
+        self.assign_pattern_into_struct_with_types(base, su, items, &[]);
+    }
+
+    fn assign_pattern_into_struct_with_types<'a>(
+        &mut self,
+        base: &str,
+        su: &crate::ast::types::StructUnionType,
+        items: &'a [AssignmentPatternItem],
+        outer_types: &[(DataType, &'a Expression)],
+    ) {
+        let is_struct_member = |name: &str| {
+            su.members
+                .iter()
+                .any(|m| m.declarators.iter().any(|md| md.name.name == name))
+        };
+        let mut local_types: Vec<(DataType, &'a Expression)> = Vec::new();
+        for item in items {
+            match item {
+                AssignmentPatternItem::Ordered(_) | AssignmentPatternItem::Default(_) => {}
+                AssignmentPatternItem::Named(id, _) if is_struct_member(&id.name) => {}
+                _ => {
+                    if let Some((dt, e)) = self.array_pattern_type_key(item) {
+                        local_types.push((dt, e));
+                    }
+                }
+            }
+        }
+        let combined_owned: Vec<(DataType, &'a Expression)>;
+        let combined_types: &[(DataType, &'a Expression)] = if local_types.is_empty() {
+            outer_types
+        } else if outer_types.is_empty() {
+            local_types.as_slice()
+        } else {
+            local_types.extend_from_slice(outer_types);
+            combined_owned = local_types;
+            combined_owned.as_slice()
+        };
+
+        let mut target = String::with_capacity(base.len() + 16);
+        target.push_str(base);
+        target.push('.');
+        let prefix_len = target.len();
+
         for (mname, mdt, dims, e, explicit) in self.bind_struct_pattern_items(su, items) {
-            let Some(e) = e else {
-                continue;
+            target.truncate(prefix_len);
+            target.push_str(&mname);
+            let matched_outer = if !outer_types.is_empty() && dims.is_empty() {
+                outer_types
+                    .iter()
+                    .rev()
+                    .find(|(kt, _)| self.pattern_type_matches(&mdt, kt))
+                    .map(|(_, v)| *v)
+            } else {
+                None
             };
-            let target = format!("{}.{}", base, mname);
+            if let Some(ov) = matched_outer {
+                self.assign_pattern_or_leaf(&target, &mdt, ov);
+                continue;
+            }
             if dims.is_empty() {
+                if !explicit && !combined_types.is_empty() {
+                    if let DataType::Struct(inner) = self.resolve_dt(&mdt)
+                        && Self::spreads_member_wise(&inner)
+                    {
+                        let synth_single;
+                        let sub: &[AssignmentPatternItem] = match e.map(|x| &self.unpacked_pattern(x).kind) {
+                            Some(ExprKind::AssignmentPattern(sub)) => sub.as_slice(),
+                            _ => match e {
+                                Some(x) => {
+                                    synth_single = [AssignmentPatternItem::Default(x.clone())];
+                                    &synth_single
+                                }
+                                None => &[],
+                            },
+                        };
+                        self.assign_pattern_into_struct_with_types(
+                            &target,
+                            &inner,
+                            sub,
+                            combined_types,
+                        );
+                        continue;
+                    }
+                    if let Some(e) = e
+                        && let Some(v) = self.eval_packed_with_outer_types(
+                            e,
+                            &mdt,
+                            combined_types.iter().map(|(kt, v)| (kt, *v)),
+                        )
+                    {
+                        self.write_pattern_leaf(&target, v);
+                        continue;
+                    }
+                }
+                let Some(e) = e else {
+                    continue;
+                };
                 // §10.9.2: the type and default keys reach a packed member
                 // no other key sets.
                 if !explicit {
                     let capture = self.pattern_nba_leaves.take();
-                    let value = self.eval_default_in_packed_type(items, &mdt);
+                    let value =
+                        self.eval_default_in_packed_type(items, &mdt, &is_struct_member);
                     self.pattern_nba_leaves = capture;
                     if let Some(v) = value {
                         self.write_pattern_leaf(&target, v);
                         continue;
                     }
+                }
+                // §6.6.7, §7.2.2, §10.9.2: an explicit struct-valued item
+                // (including a resolver driver's nested member) supplies its
+                // own leaves. Only a scalar default broadcasts to every leaf.
+                if explicit
+                    && let ExprKind::Ident(h) = &e.kind
+                    && h.path.iter().all(|seg| seg.selects.is_empty())
+                    && let Some(inner) = self.unpacked_struct_of(&mdt)
+                    && let Some(src) = self.flat_member_name(e)
+                    && self.struct_storage_exists(&src, &inner)
+                {
+                    let leaves: Vec<_> = self.struct_leaf_suffixes(&inner)
+                        .into_iter()
+                        .map(|suffix| {
+                            let path = format!(".{suffix}");
+                            let source = Self::append_leaf_path(e, &path);
+                            (format!("{target}{path}"), self.eval_expr(&source))
+                        })
+                        .collect();
+                    for (key, value) in leaves {
+                        self.write_pattern_leaf(&key, value);
+                    }
+                    continue;
                 }
                 self.assign_pattern_or_leaf(&target, &mdt, e);
                 continue;
@@ -1142,7 +1542,10 @@ impl Simulator {
             // that REPLACES the old contents. A `default:` value names an
             // element, never a whole collection, so it leaves one alone.
             if dims.len() == 1 && Self::coll_kind_of(&dims).is_some() {
-                if explicit && self.ensure_struct_member_coll(&target) {
+                if let Some(e) = e
+                    && explicit
+                    && self.ensure_struct_member_coll(&target)
+                {
                     self.assign_whole_coll(&target, Some(&mdt), e);
                 }
                 continue;
@@ -1151,40 +1554,194 @@ impl Simulator {
             let Some(lists) = self.member_dim_indices(&dims) else {
                 continue;
             };
-            self.assign_pattern_over_dims(&target, &mdt, &lists, e);
+            let member_outer = if explicit {
+                outer_types
+            } else {
+                combined_types
+            };
+            if e.is_some() || !member_outer.is_empty() {
+                self.assign_pattern_over_dims_with_types(&target, &mdt, &lists, e, !explicit, member_outer);
+            }
         }
     }
 
-    /// Spread one pattern item over the unpacked array rooted at `target`,
-    /// whose remaining dimensions are `lists` (declared order, outermost
-    /// first). IEEE 1800-2017 §10.10: a nested pattern supplies the elements
-    /// of the outermost dimension left bound first — positionally, by
-    /// `index:` key, or through `default:` for any element left unset — and
-    /// each item recurses into the next dimension. Anything that is not a
-    /// pattern (a `default:` value of the enclosing struct pattern, say)
-    /// fills every element below.
-    pub(super) fn assign_pattern_over_dims(
+    /// Evaluate `e` (a pattern or scalar default) for a packed aggregate `dt`
+    /// with `outer_types` applied above `e` (so outer type keys win over items
+    /// inside a `default:'{...}`). Never wraps a scalar for a simple bit vector
+    /// (which would spread the scalar across individual bits).
+    pub(super) fn eval_packed_with_outer_types<'a>(
+        &mut self,
+        e: &Expression,
+        dt: &DataType,
+        outer_types: impl IntoIterator<Item = (&'a DataType, &'a Expression)>,
+    ) -> Option<Value> {
+        let is_pat = matches!(
+            self.unpacked_pattern(e).kind,
+            ExprKind::AssignmentPattern(_)
+        );
+        if !is_pat && !crate::compiler::packed_assignment_pattern_plan::is_packed_aggregate(dt, self)
+        {
+            return None;
+        }
+        let mut synth: Vec<AssignmentPatternItem> = match &self.unpacked_pattern(e).kind {
+            ExprKind::AssignmentPattern(sub) => sub.clone(),
+            _ => vec![AssignmentPatternItem::Default(e.clone())],
+        };
+        for (kt, v) in outer_types {
+            synth.push(AssignmentPatternItem::Typed(kt.clone(), v.clone()));
+        }
+        let expr = Expression::new(ExprKind::AssignmentPattern(synth), e.span);
+        let capture = self.pattern_nba_leaves.take();
+        let value = self.eval_in_packed_type(&expr, dt);
+        self.pattern_nba_leaves = capture;
+        value
+    }
+
+    fn is_struct_elem_pattern(&mut self, e: &Expression, dt: &DataType) -> bool {
+        let DataType::Struct(su) = self.resolve_dt(dt) else {
+            return false;
+        };
+        if !Self::spreads_member_wise(&su) {
+            return false;
+        }
+        if let ExprKind::TypedPattern { ty, .. } = &e.kind
+            && self.pattern_type_matches(dt, ty)
+        {
+            return true;
+        }
+        let ExprKind::AssignmentPattern(sub) = &self.unpacked_pattern(e).kind else {
+            return false;
+        };
+        sub.iter().any(|it| {
+            matches!(
+                it,
+                AssignmentPatternItem::Named(id, _)
+                    if su.members.iter().any(|m| m.declarators.iter().any(|d| d.name.name == id.name))
+            )
+        })
+    }
+
+    fn leaf_elem_type<'a>(&self, dt: &'a DataType) -> std::borrow::Cow<'a, DataType> {
+        let mut cur: std::borrow::Cow<'a, DataType> = std::borrow::Cow::Borrowed(dt);
+        for _ in 0..16 {
+            let DataType::TypeReference {
+                name, dimensions, ..
+            } = cur.as_ref()
+            else {
+                break;
+            };
+            if !dimensions.is_empty() {
+                break;
+            }
+            let key_cow: std::borrow::Cow<'_, str> = if name.has_scope() {
+                std::borrow::Cow::Owned(name.qualified())
+            } else {
+                std::borrow::Cow::Borrowed(name.name.name.as_str())
+            };
+            if self
+                .typedef_unpacked_dims_of(key_cow.as_ref())
+                .is_some_and(|d| !d.is_empty())
+                && let Some(target) = self.lookup_typedef_target(key_cow.as_ref())
+            {
+                cur = std::borrow::Cow::Owned(target);
+                continue;
+            }
+            break;
+        }
+        cur
+    }
+
+    fn assign_pattern_over_dims_with_types<'a>(
         &mut self,
         target: &str,
         dt: &DataType,
         lists: &[Vec<i64>],
-        e: &Expression,
+        e: Option<&'a Expression>,
+        from_default: bool,
+        outer_types: &[(DataType, &'a Expression)],
     ) {
         let Some((first, rest)) = lists.split_first() else {
-            self.assign_pattern_or_leaf(target, dt, e);
-            return;
-        };
-        match &self.unpacked_pattern(e).kind {
-            ExprKind::AssignmentPattern(sub) => {
-                self.assign_pattern_items_over_dims(target, dt, lists, sub);
-            }
-            // §10.9.1, §10.10: an unpacked array value supplies the elements.
-            _ if self.assign_array_item(target, lists, dt, e) => {}
-            _ => {
-                for idx in first {
-                    self.assign_pattern_over_dims(&format!("{}[{}]", target, idx), dt, rest, e);
+            let leaf_dt = self.leaf_elem_type(dt);
+            for (key_dt, val) in outer_types.iter().rev() {
+                if self.pattern_type_matches(leaf_dt.as_ref(), key_dt) {
+                    self.assign_pattern_or_leaf(target, leaf_dt.as_ref(), val);
+                    return;
                 }
             }
+            if !outer_types.is_empty()
+                && let DataType::Struct(su) = self.resolve_dt(leaf_dt.as_ref())
+                && Self::spreads_member_wise(&su)
+            {
+                let synth_single;
+                let sub: &[AssignmentPatternItem] = match e.map(|x| &self.unpacked_pattern(x).kind) {
+                    Some(ExprKind::AssignmentPattern(items)) => items.as_slice(),
+                    _ => match e {
+                        Some(x) => {
+                            synth_single = [AssignmentPatternItem::Default(x.clone())];
+                            &synth_single
+                        }
+                        None => &[],
+                    },
+                };
+                self.assign_pattern_into_struct_with_types(target, &su, sub, outer_types);
+                return;
+            }
+            if let Some(e) = e {
+                if !outer_types.is_empty()
+                    && let Some(v) = self.eval_packed_with_outer_types(
+                        e,
+                        leaf_dt.as_ref(),
+                        outer_types.iter().map(|(kt, v)| (kt, *v)),
+                    )
+                {
+                    self.write_pattern_leaf(target, v);
+                    return;
+                }
+                // §10.9.1: an inherited default can descend further into the
+                // packed element; a value of matching type is stored whole.
+                if from_default && !matches!(e.kind, ExprKind::AssignmentPattern(_))
+                    && crate::compiler::packed_assignment_pattern_plan::is_packed_aggregate(leaf_dt.as_ref(), self)
+                {
+                    let items = [AssignmentPatternItem::Default(e.clone())];
+                    let capture = self.pattern_nba_leaves.take();
+                    let v = self.eval_default_in_packed_type(&items, leaf_dt.as_ref(), &|_| false);
+                    self.pattern_nba_leaves = capture;
+                    if let Some(v) = v {
+                        self.write_pattern_leaf(target, v);
+                        return;
+                    }
+                }
+                self.assign_pattern_or_leaf(target, leaf_dt.as_ref(), e);
+            }
+            return;
+        };
+        if let Some(e) = e {
+            match &self.unpacked_pattern(e).kind {
+                ExprKind::AssignmentPattern(sub) if !self.is_struct_elem_pattern(e, dt) => {
+                    self.assign_pattern_items_over_dims_with_types(
+                        target,
+                        dt,
+                        lists,
+                        sub,
+                        outer_types,
+                    );
+                    return;
+                }
+                // §10.9.1, §10.10: an unpacked array value supplies the elements.
+                _ if outer_types.is_empty() && self.assign_array_item(target, lists, dt, e) => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        use std::fmt::Write;
+        let mut elem_target = String::with_capacity(target.len() + 8);
+        elem_target.push_str(target);
+        let base_len = elem_target.len();
+        for idx in first {
+            elem_target.truncate(base_len);
+            let _ = write!(&mut elem_target, "[{}]", idx);
+            self.assign_pattern_over_dims_with_types(&elem_target, dt, rest, e, from_default, outer_types);
         }
     }
 
@@ -1196,6 +1753,17 @@ impl Simulator {
         dt: &DataType,
         lists: &[Vec<i64>],
         sub: &[AssignmentPatternItem],
+    ) {
+        self.assign_pattern_items_over_dims_with_types(target, dt, lists, sub, &[]);
+    }
+
+    fn assign_pattern_items_over_dims_with_types<'a>(
+        &mut self,
+        target: &str,
+        dt: &DataType,
+        lists: &[Vec<i64>],
+        sub: &'a [AssignmentPatternItem],
+        outer_types: &[(DataType, &'a Expression)],
     ) {
         let Some((first, rest)) = lists.split_first() else {
             return;
@@ -1209,13 +1777,27 @@ impl Simulator {
                 super::elaborate::struct_pattern_count_value(&self.eval_expr(count))
             })
         {
+            use std::fmt::Write;
+            let mut elem_target = String::with_capacity(target.len() + 8);
+            elem_target.push_str(target);
+            let base_len = elem_target.len();
             for (idx, v) in first.iter().zip(expanded) {
-                self.assign_pattern_over_dims(&format!("{}[{}]", target, idx), dt, rest, v);
+                elem_target.truncate(base_len);
+                let _ = write!(&mut elem_target, "[{}]", idx);
+                self.assign_pattern_over_dims_with_types(
+                    &elem_target,
+                    dt,
+                    rest,
+                    Some(v),
+                    false,
+                    outer_types,
+                );
             }
             return;
         }
-        let mut per_elem: Vec<Option<&Expression>> = vec![None; first.len()];
-        let mut dflt: Option<&Expression> = None;
+        let mut per_elem: Vec<Option<&'a Expression>> = vec![None; first.len()];
+        let mut local_types: Vec<(DataType, &'a Expression)> = Vec::new();
+        let mut dflt: Option<&'a Expression> = None;
         let mut pos = 0usize;
         for item in sub {
             match item {
@@ -1225,23 +1807,84 @@ impl Simulator {
                     }
                     pos += 1;
                 }
-                AssignmentPatternItem::Keyed(_, _) | AssignmentPatternItem::Named(_, _) => {
-                    let Some(k) = self.array_pattern_key(item) else {
+                AssignmentPatternItem::Default(v) => dflt = Some(v),
+                AssignmentPatternItem::Typed(key_dt, v) => {
+                    local_types.push((key_dt.clone(), v));
+                }
+                AssignmentPatternItem::Keyed(k, v) => {
+                    if matches!(k.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. })
+                        && let Some((key_dt, _)) = self.array_pattern_type_key(item)
+                    {
+                        local_types.push((key_dt, v));
                         continue;
-                    };
-                    if let Some(key) = self.eval_expr(&k).to_i64() {
-                        if let Some(p) = first.iter().position(|&i| i == key) {
-                            per_elem[p] = Some(item.expr());
-                        }
+                    }
+                    if let Some(key) = self.eval_expr(k).to_i64()
+                        && let Some(p) = first.iter().position(|&i| i == key)
+                    {
+                        per_elem[p] = Some(v);
                     }
                 }
-                AssignmentPatternItem::Default(v) => dflt = Some(v),
-                _ => {}
+                AssignmentPatternItem::Named(id, v) => {
+                    if let Some((key_dt, _)) = self.array_pattern_type_key(item) {
+                        local_types.push((key_dt, v));
+                        continue;
+                    }
+                    let key_expr = crate::compiler::packed_assignment_pattern_plan::ident_expr(id);
+                    if let Some(key) = self.eval_expr(&key_expr).to_i64()
+                        && let Some(p) = first.iter().position(|&i| i == key)
+                    {
+                        per_elem[p] = Some(v);
+                    }
+                }
             }
         }
+        let combined_owned: Vec<(DataType, &'a Expression)>;
+        let combined_types: &[(DataType, &'a Expression)] = if local_types.is_empty() {
+            outer_types
+        } else if outer_types.is_empty() {
+            local_types.as_slice()
+        } else {
+            local_types.extend_from_slice(outer_types);
+            combined_owned = local_types;
+            combined_owned.as_slice()
+        };
+        use std::fmt::Write;
+        let mut elem_target = String::with_capacity(target.len() + 8);
+        elem_target.push_str(target);
+        let base_len = elem_target.len();
         for (p, idx) in first.iter().enumerate() {
-            if let Some(v) = per_elem[p].or(dflt) {
-                self.assign_pattern_over_dims(&format!("{}[{}]", target, idx), dt, rest, v);
+            elem_target.truncate(base_len);
+            let _ = write!(&mut elem_target, "[{}]", idx);
+            if let Some(v) = per_elem[p] {
+                self.assign_pattern_over_dims_with_types(
+                    &elem_target,
+                    dt,
+                    rest,
+                    Some(v),
+                    false,
+                    outer_types,
+                );
+                continue;
+            }
+            if !rest.is_empty()
+                && let Some(matched) = combined_types
+                    .iter()
+                    .rev()
+                    .find(|(kt, _)| self.pattern_subarray_matches(dt, rest, kt))
+                    .map(|(_, v)| *v)
+            {
+                self.assign_pattern_over_dims_with_types(&elem_target, dt, rest, Some(matched), false, &[]);
+                continue;
+            }
+            if dflt.is_some() || !combined_types.is_empty() {
+                self.assign_pattern_over_dims_with_types(
+                    &elem_target,
+                    dt,
+                    rest,
+                    dflt,
+                    true,
+                    combined_types,
+                );
             }
         }
     }
@@ -1271,7 +1914,7 @@ impl Simulator {
             // members default to 0 as well (§7.2.1, §7.4) — seeded per
             // element leaf (`arr[1].a`), never on the container name.
             if self.packed_type_is_mixed(&dt) {
-                self.mixed_packed_vars.insert(vname.clone());
+                class_metadata!(self.mixed_packed_vars, insert(vname.clone()));
             }
             let fixed_1d = self.module.arrays.get(&vname).copied();
             let fixed_2d = self.module.arrays_2d.get(&vname).copied();
@@ -1296,6 +1939,10 @@ impl Simulator {
                 };
                 for e in elems {
                     self.zero_two_state_members(&e, &su);
+                    // §7.2.2: each element starts with its members' declared
+                    // defaults, as a scalar variable of the type does (the
+                    // elaborator writes those as initial assignments).
+                    self.apply_struct_member_defaults(&e, &su, 0);
                 }
                 continue;
             }
@@ -1320,12 +1967,12 @@ impl Simulator {
                     let mut ts: HashSet<String> = HashSet::default();
                     Self::collect_two_state_leaves(self, &su, "", &mut ts);
                     let mut changed = false;
-                    for (fname, off, w) in fields {
-                        if !ts.contains(&fname) {
+                    for (fname, off, w) in &fields {
+                        if !ts.contains(fname) {
                             continue;
                         }
-                        for i in 0..w {
-                            let idx = (off + i) as usize;
+                        for i in 0..*w {
+                            let idx = (*off + i) as usize;
                             if idx < cur.width as usize
                                 && !matches!(cur.get_bit(idx), LogicBit::Zero | LogicBit::One)
                             {
@@ -1517,6 +2164,61 @@ impl Simulator {
         }
     }
 
+    /// §7.2.2: write each declared member default of the unpacked struct
+    /// `su` (`real a = 1.5;`) into the leaves under `base`, converted to the
+    /// member's type; nested unpacked struct members recurse. Members with
+    /// unpacked dimensions keep their defaults.
+    pub(super) fn apply_struct_member_defaults(
+        &mut self,
+        base: &str,
+        su: &crate::ast::types::StructUnionType,
+        depth: u32,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        for m in &su.members {
+            let resolved = self.resolve_dt(&m.data_type);
+            for md in &m.declarators {
+                if !md.dimensions.is_empty() {
+                    continue;
+                }
+                let leaf = format!("{}.{}", base, md.name.name);
+                match (&resolved, &md.init) {
+                    (DataType::Struct(inner), None) if Self::spreads_member_wise(inner) => {
+                        let inner = inner.clone();
+                        self.apply_struct_member_defaults(&leaf, &inner, depth + 1);
+                    }
+                    (_, Some(init)) if self.signal_name_to_id.contains_key(leaf.as_str()) => {
+                        let w = super::elaborate::resolve_type_width(
+                            &m.data_type,
+                            Some(&self.module.parameters),
+                            Some(&self.module.typedefs),
+                        )
+                        .max(1);
+                        let raw = self.eval_expr_ctx(init, w);
+                        let two_state = super::elaborate::is_type_two_state_resolved(
+                            &m.data_type,
+                            &self.module.typedef_types,
+                        );
+                        let is_real = self.dt_is_real(&m.data_type);
+                        let signed = self.type_is_signed_concrete(&m.data_type);
+                        let v = Self::fit_local_decl_init(
+                            raw,
+                            w,
+                            &m.data_type,
+                            two_state,
+                            is_real,
+                            signed,
+                        );
+                        self.set_signal_value_by_name(&leaf, v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub(super) fn zero_two_state_members(
         &mut self,
         base: &str,
@@ -1526,14 +2228,15 @@ impl Simulator {
         for m in &su.members {
             let resolved = self.resolve_dt(&m.data_type);
             for md in &m.declarators {
+                let dims = self.member_dims(&m.data_type, &md.dimensions);
                 let mbase = format!("{}.{}", base, md.name.name);
                 // §7.4.2: a member with fixed unpacked dimensions is one leaf
                 // per element, each defaulting like a scalar member; a
                 // dynamic member has no leaves to seed.
-                let leaves: Vec<String> = if md.dimensions.is_empty() {
+                let leaves: Vec<String> = if dims.is_empty() {
                     vec![mbase]
                 } else {
-                    match self.member_elem_indices(&md.dimensions) {
+                    match self.member_elem_indices(&dims) {
                         Some(tups) => tups
                             .iter()
                             .map(|t| format!("{}{}", mbase, Self::index_suffix(t)))
@@ -1611,7 +2314,8 @@ impl Simulator {
                 // element, and a nested unpacked struct per leaf: probe the
                 // first of them (a struct whose members are all arrays, like
                 // `struct { bit [7:0] m [2][2]; }`, has no `src.m` at all).
-                if let Some(lists) = self.member_dim_indices(&md.dimensions) {
+                let dims = self.member_dims(&m.data_type, &md.dimensions);
+                if let Some(lists) = self.member_dim_indices(&dims) {
                     let first: Vec<i64> = lists.iter().map(|l| l[0]).collect();
                     leaf.push_str(&Self::index_suffix(&first));
                 }
@@ -1700,13 +2404,13 @@ impl Simulator {
         }
         if let Some(&(r0, r1, _)) = self.module.arrays_2d.get(name) {
             return Some(match self.module.unpacked_decl_dims.get(name) {
-                Some(d) if d.len() == 2 => d.clone(),
+                Some(d) if d.len() == 2 => d.to_vec(),
                 _ => vec![r0, r1],
             });
         }
         let (shape, _) = self.module.arrays_nd.get(name)?;
         Some(match self.module.unpacked_decl_dims.get(name) {
-            Some(d) if d.len() == shape.len() => d.clone(),
+            Some(d) if d.len() == shape.len() => d.to_vec(),
             _ => shape.clone(),
         })
     }
@@ -1788,7 +2492,6 @@ impl Simulator {
                 .iter()
                 .map(|s| s.trim_matches(['[', ']']).parse().ok())
                 .collect::<Option<_>>()?;
-            let elems = self.pattern_elems(items, &indices);
             // §11.8.2: a real element lends no integral width. Lending the
             // 64-bit element width wraps `u - 2` at 64 bits.
             let mut cur = lvalue;
@@ -1797,8 +2500,20 @@ impl Simulator {
                 idx.insert(0, self.eval_expr(index).to_i64().unwrap_or(0));
                 cur = expr;
             }
-            let real_row = matches!(&cur.kind, ExprKind::Ident(h) if self
-                .lookup_signal_real(&Self::elem_name(&self.resolve_hier_name(h), &idx)));
+            let base_name = match &cur.kind {
+                ExprKind::Ident(h) => Some(self.resolve_hier_name(h).into_owned()),
+                _ => None,
+            };
+            let elem_dt = base_name
+                .as_deref()
+                .and_then(|n| self.module.var_decl_types.get(n).cloned());
+            let elems = match elem_dt.as_ref() {
+                Some(dt) => self.pattern_elems_for_type(items, &indices, dt),
+                None => self.pattern_elems(items, &indices),
+            };
+            let real_row = base_name
+                .as_deref()
+                .is_some_and(|n| self.lookup_signal_real(&Self::elem_name(n, &idx)));
             for (sfx, e) in targets.iter().zip(elems) {
                 let e = e?;
                 values.push(if real_row {
@@ -1806,6 +2521,17 @@ impl Simulator {
                 } else {
                     self.eval_target_rhs(&Self::append_leaf_path(lvalue, sfx), e)
                 });
+            }
+        } else if let ExprKind::Concatenation(parts) = &rvalue.kind {
+            // §10.10: an unpacked array concatenation over a row of one
+            // dimension (`q[1] <= {a, b}`): every operand is read now, and
+            // one that is an unpacked array contributes each of its elements.
+            if parts.is_empty() || targets.first()?.matches('[').count() != 1 {
+                return None;
+            }
+            values = self.unpacked_concat_operand_values(parts.iter().collect(), true, None);
+            if values.len() != targets.len() {
+                return None;
             }
         } else {
             // A row or whole multi-dimensional array, or a plain 1-D unpacked
@@ -1844,6 +2570,8 @@ impl Simulator {
         lvalue: &Expression,
         rvalue: &Expression,
     ) -> Option<Vec<(Expression, Value)>> {
+        // §10.4.2: a parenthesized struct still names the same leaf storage.
+        let rvalue = Self::unparen(rvalue);
         match &lvalue.kind {
             ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {}
             ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {}
@@ -1952,9 +2680,10 @@ impl Simulator {
     ) {
         for m in &su.members {
             for md in &m.declarators {
+                let dims = self.member_dims(&m.data_type, &md.dimensions);
                 let d = format!("{}.{}", dst, md.name.name);
                 let sname = format!("{}.{}", src, md.name.name);
-                if md.dimensions.is_empty() {
+                if dims.is_empty() {
                     if let DataType::Struct(inner) = self.resolve_dt(&m.data_type) {
                         if Self::spreads_member_wise(&inner) {
                             self.copy_unpacked_struct(&d, &sname, &inner);
@@ -1971,7 +2700,7 @@ impl Simulator {
                         );
                         self.write_struct_leaf(&d, v, is_str);
                     }
-                } else if md.dimensions.iter().any(|dim| {
+                } else if dims.iter().any(|dim| {
                     matches!(
                         dim,
                         crate::ast::types::UnpackedDimension::Unsized(_)
@@ -1987,15 +2716,15 @@ impl Simulator {
                     // saw (`pq[0].data`) — register it so `.size()`/push_back
                     // on it hit the collection paths instead of reading 0.
                     // §7.9.9: an ASSOCIATIVE member copies its entries by key.
-                    if md.dimensions.len() == 1
+                    if dims.len() == 1
                         && matches!(
-                            md.dimensions[0],
+                            dims[0],
                             crate::ast::types::UnpackedDimension::Associative { .. }
                         )
                     {
                         self.ensure_struct_member_coll(&sname);
                         if !self.ensure_struct_member_coll(&d) {
-                            let sk = self.string_keyed_dim(&md.dimensions[0]);
+                            let sk = self.string_keyed_dim(&dims[0]);
                             self.register_struct_member_coll_as(
                                 &d,
                                 StructCollKind::Assoc,
@@ -2007,7 +2736,7 @@ impl Simulator {
                         continue;
                     }
                     if !self.ensure_struct_member_coll(&d) {
-                        self.module.dynamic_arrays.insert(d.clone());
+                        class_metadata!(self.module.dynamic_arrays, insert(d.clone()));
                     }
                     let n = self.get_queue_size(&sname);
                     for j in 0..n {
@@ -2017,7 +2746,7 @@ impl Simulator {
                         }
                     }
                     self.set_queue_size(&d, n);
-                } else if let Some(tups) = self.member_elem_indices(&md.dimensions) {
+                } else if let Some(tups) = self.member_elem_indices(&dims) {
                     // An array of unpacked STRUCTS has no element leaf of its
                     // own — each element copies member by member.
                     let elem_su = self.unpacked_struct_of(&m.data_type);
@@ -2026,8 +2755,15 @@ impl Simulator {
                         let (di, si) = (format!("{}{}", d, sfx), format!("{}{}", sname, sfx));
                         if let Some(inner) = &elem_su {
                             self.copy_unpacked_struct(&di, &si, inner);
-                        } else if let Some(v) = self.get_signal_value_by_name(&si) {
-                            self.write_leaf_by_name(&di, v);
+                        } else if let Some(v) = self.struct_leaf_value(&si) {
+                            let is_str = matches!(
+                                self.resolve_dt_ref(&m.data_type),
+                                DataType::Simple {
+                                    kind: crate::ast::types::SimpleType::String,
+                                    ..
+                                }
+                            );
+                            self.write_struct_leaf(&di, v, is_str);
                         }
                     }
                 }
@@ -2052,6 +2788,9 @@ impl Simulator {
     pub(super) fn write_struct_leaf(&mut self, flat: &str, v: Value, is_str: bool) {
         if let Some((h, key)) = flat.split_once('#')
             && let Ok(h) = h.parse::<usize>()
+            && !flat.split_once('[').is_some_and(|(root, _)| {
+                self.module.arrays_2d.contains_key(root) || self.module.arrays_nd.contains_key(root)
+            })
             && let Some(Some(inst)) = self.heap.get_mut(h)
             && let Some(old) = inst.properties.get_mut(key)
         {
@@ -2212,11 +2951,12 @@ impl Simulator {
     /// exactly the entries of associative array `src`.
     pub(super) fn store_assoc_elem(&mut self, elem: &str, src: &str) {
         let is_str = self.is_string_keyed_array(src);
-        self.module
-            .associative_arrays
-            .insert(elem.to_string(), is_str);
+        class_metadata!(
+            self.module.associative_arrays,
+            insert(elem.to_string(), is_str)
+        );
         if let Some(w) = self.module.assoc_elem_widths.get(src).copied() {
-            self.module.assoc_elem_widths.insert(elem.to_string(), w);
+            class_metadata!(self.module.assoc_elem_widths, insert(elem.to_string(), w));
         }
         self.copy_assoc_entries(elem, src);
     }
@@ -2609,6 +3349,36 @@ impl Simulator {
         }
     }
 
+    /// §5.7.1, §6.12.1: an unbased unsized literal stored into a real target
+    /// converts at its self-determined one bit (`r <= '1` stores 1.0); the
+    /// target's 64-bit storage width would otherwise widen it to 2**64-1
+    /// first. Any other value is returned unchanged.
+    pub(super) fn fill_into_real_target(&mut self, lvalue: &Expression, val: Value) -> Value {
+        if !val.is_fill {
+            return val;
+        }
+        let real = self.assign_rhs_ctx(lvalue, 64) == 0
+            || self
+                .resolve_nba_target(lvalue)
+                .is_some_and(|id| self.signal_real.get(id).copied().unwrap_or(false))
+            || match &lvalue.kind {
+                // An element of a real array, queue or associative array.
+                ExprKind::Index { expr: base, .. } => match &base.kind {
+                    ExprKind::Ident(h) => {
+                        let n = self.resolve_hier_name(h).into_owned();
+                        self.coll_elem_is_real(&n)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+        if real {
+            Value::from_f64(val.to_f64())
+        } else {
+            val
+        }
+    }
+
     #[inline(never)]
     pub(super) fn assign_rhs_ctx(&mut self, lvalue: &Expression, w: u32) -> u32 {
         // A real variable is 64 bits wide; any other width is integral.
@@ -2707,8 +3477,14 @@ impl Simulator {
                 "$__xz_type_cast" => matches!(
                     args.first().map(|a| &a.kind),
                     Some(ExprKind::TypeLiteral(dt))
-                        if crate::compiler::elaborate::is_type_real(dt)
+                        if self.dt_is_real(dt)
                 ),
+                // §6.24.1: `R'(i)` with `typedef real R` is a real operand.
+                "$__xz_named_cast" => args
+                    .first()
+                    .and_then(|a| self.named_cast_key(a))
+                    .and_then(|k| self.module.typedef_types.get(&k))
+                    .is_some_and(|dt| self.dt_is_real(dt)),
                 n => super::bytecode::system_function_is_real(n),
             },
             _ => false,
@@ -2728,12 +3504,7 @@ impl Simulator {
                 .module
                 .functions
                 .get(&h.path[0].name.name)
-                .is_some_and(|fd| {
-                    super::elaborate::is_type_real_resolved(
-                        &fd.return_type,
-                        &self.module.typedef_types,
-                    )
-                })
+                .is_some_and(|fd| self.dt_is_real(&fd.return_type))
     }
 
     /// A constant expression by its shape — literals, parameters, and
@@ -2769,7 +3540,10 @@ impl Simulator {
             }
             ExprKind::SystemCall { name, args } => match name.as_str() {
                 "$__xz_type_cast" => args.get(1).is_some_and(|a| self.expr_is_constant(a)),
-                n if n != "$realtime" && super::bytecode::system_function_is_real(n) => {
+                n if n != "$realtime"
+                    && n != "$__xz_realtime_at"
+                    && super::bytecode::system_function_is_real(n) =>
+                {
                     args.iter().all(|a| self.expr_is_constant(a))
                 }
                 _ => false,
@@ -2778,11 +3552,7 @@ impl Simulator {
         }
     }
 
-    /// §11.8.2 operators with a REAL operand (see the bytecode compiler's
-    /// `compile_real_operator`): an arithmetic operator converts each integral
-    /// operand from its SELF-determined value; a relational or equality
-    /// operator propagates the real type one operator into a CONSTANT integral
-    /// side. None when neither operand is real.
+    /// §11.8.2: convert each integral operand from its self-determined value.
     #[inline(never)]
     pub(super) fn eval_real_operator(
         &mut self,
@@ -2806,32 +3576,13 @@ impl Simulator {
         ) {
             return None;
         }
-        let cmp = matches!(
-            op,
-            BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::Lt
-                | BinaryOp::Leq
-                | BinaryOp::Gt
-                | BinaryOp::Geq
-        );
         let lr = self.expr_is_real_static(left);
         let rr = self.expr_is_real_static(right);
         if !lr && !rr {
             return None;
         }
-        // Only a CONSTANT integral side takes the real type in a comparison,
-        // as in the reference simulator (see the bytecode compiler).
-        let l = if cmp && !lr && self.expr_is_constant(left) {
-            self.eval_in_real_context(left)
-        } else {
-            self.real_operand(left)
-        };
-        let r = if cmp && !rr && self.expr_is_constant(right) {
-            self.eval_in_real_context(right)
-        } else {
-            self.real_operand(right)
-        };
+        let l = self.real_operand(left);
+        let r = self.real_operand(right);
         Some(Self::real_binop(op, &l, &r))
     }
 
@@ -2891,15 +3642,17 @@ impl Simulator {
             return None;
         }
         let c = self.eval_expr(condition);
-        let taken = if !c.has_unknown() && c.is_true() {
-            then_expr
-        } else {
-            else_expr
+        let mut arm = |e: &Expression| {
+            if self.expr_is_constant(e) {
+                self.eval_in_real_context(e)
+            } else {
+                self.real_operand(e)
+            }
         };
-        Some(if self.expr_is_constant(taken) {
-            self.eval_in_real_context(taken)
-        } else {
-            self.real_operand(taken)
+        Some(match c.is_nonzero() {
+            Some(true) => arm(then_expr),
+            Some(false) => arm(else_expr),
+            None => arm(then_expr).merge_unknown(&arm(else_expr)),
         })
     }
 
@@ -2964,32 +3717,13 @@ impl Simulator {
         }
     }
 
-    /// §6.16.6 compare/icompare, matching the reference simulator: the
-    /// byte difference at the first mismatch within the common length,
-    /// or ±1 by length when one string is a prefix of the other.
-    /// `compare` takes the difference of the characters as SIGNED bytes
-    /// (`"\x80".compare("\x7f")` is -255), `icompare` as unsigned bytes
-    /// after ASCII case folding. Both operands are string text forms (one
-    /// Latin-1 char per byte), so they are walked by char, never by their
-    /// UTF-8 encoding.
+    /// IEEE 1800-2023 §6.16.6 and Table 6-9 use unsigned byte ordering.
+    /// The text representation stores one Latin-1 character per SV byte.
     pub(super) fn sv_strcmp(a: &str, b: &str, icase: bool) -> i64 {
-        Self::sv_strcmp_by(a, b, |b| {
-            if icase {
-                b.to_ascii_lowercase() as i64
-            } else {
-                b as i8 as i64
-            }
-        })
-    }
-
-    /// The lexicographic ORDER of two strings for the `==`/`<` operator
-    /// family (§6.16 Table 6-9): unsigned byte differences.
-    pub(super) fn sv_str_order(a: &str, b: &str) -> i64 {
-        Self::sv_strcmp_by(a, b, |b| b as i64)
-    }
-
-    pub(super) fn sv_strcmp_by(a: &str, b: &str, byte: impl Fn(u8) -> i64) -> i64 {
-        let byte = |c: char| byte(c as u32 as u8);
+        let byte = |c: char| {
+            let b = c as u8;
+            i64::from(if icase { b.to_ascii_lowercase() } else { b })
+        };
         for (ca, cb) in a.chars().zip(b.chars()) {
             let (ca, cb) = (byte(ca), byte(cb));
             if ca != cb {
@@ -3085,11 +3819,11 @@ impl Simulator {
     /// Register `row` as an empty dynamic row shaped like `like`.
     pub(super) fn register_dyn_row_like(&mut self, row: &str, like: &str) {
         self.clear_dyn_row(row);
-        self.module.dynamic_arrays.insert(row.to_string());
+        class_metadata!(self.module.dynamic_arrays, insert(row.to_string()));
         let shape = self.module.arrays.get(like).copied().unwrap_or((0, 63, 32));
-        self.module.arrays.insert(row.to_string(), shape);
+        class_metadata!(self.module.arrays, insert(row.to_string(), shape));
         if self.module.queue_vars.contains(like) {
-            self.module.queue_vars.insert(row.to_string());
+            class_metadata!(self.module.queue_vars, insert(row.to_string()));
         }
         self.set_queue_size(row, 0);
     }
@@ -3108,22 +3842,82 @@ impl Simulator {
     /// instance context and written to `<queue>[i]`, then the queue size is
     /// set to the number of items. Mirrors the AssignmentPattern assignment
     /// path in `assign_value`.
-    pub(super) fn populate_queue_from_init(&mut self, scoped_q: &str, init: &Expression) {
+    pub(super) fn populate_queue_from_init(
+        &mut self,
+        scoped_q: &str,
+        init: &Expression,
+        elem_type: Option<DataType>,
+    ) {
+        let width = self.module.arrays.get(scoped_q).map_or(32, |a| a.2);
+        let expand_rows = self.concat_has_non_array_elements(scoped_q);
+        self.store_queue_literal(scoped_q, init, elem_type.as_ref(), width, expand_rows);
+    }
+
+    pub(super) fn store_queue_literal(
+        &mut self,
+        scoped_q: &str,
+        init: &Expression,
+        elem_type: Option<&DataType>,
+        w: u32,
+        expand_rows: bool,
+    ) {
         // §7.10.1: both the pattern form `'{1,2,3}` and the queue
         // concatenation form `{1,2,3}` initialize element-wise.
-        let elems: Vec<&Expression> = match &self.unpacked_pattern(init).kind {
-            ExprKind::AssignmentPattern(items) => items.iter().map(|it| it.expr()).collect(),
-            ExprKind::Concatenation(parts) => parts.iter().collect(),
+        let vals: Vec<Value> = match (&self.unpacked_pattern(init).kind, elem_type) {
+            // §10.9.1: a positional `N{...}` item stands for its items
+            // repeated N times (`'{3{5}}` is three elements). §11.4.12.1:
+            // each operand is evaluated exactly once, even for N = 0, and
+            // its value is copied, as a runtime assignment of the pattern
+            // does (`'{3{f()}}` calls `f` once).
+            (ExprKind::AssignmentPattern(items), None) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        AssignmentPatternItem::Ordered(e) => match &e.kind {
+                            ExprKind::Replication { count, exprs } => {
+                                let n = self.eval_expr(count).to_u64().unwrap_or(0) as usize;
+                                let once: Vec<Value> =
+                                    exprs.iter().map(|x| self.eval_expr(x)).collect();
+                                for _ in 0..n {
+                                    vals.extend(once.iter().cloned());
+                                }
+                            }
+                            _ => vals.push(self.eval_expr(e)),
+                        },
+                        _ => vals.push(self.eval_expr(it.expr())),
+                    }
+                }
+                vals
+            }
+            (ExprKind::AssignmentPattern(items), Some(dt)) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    if let AssignmentPatternItem::Ordered(e) = item
+                        && let ExprKind::Replication { count, exprs } = &e.kind
+                    {
+                        let n = self.eval_expr(count).to_u64().unwrap_or(0);
+                        let once: Vec<_> = exprs
+                            .iter()
+                            .map(|e| self.eval_pattern_leaf_value(dt, e, Some(w)))
+                            .collect();
+                        for _ in 0..n {
+                            vals.extend(once.iter().cloned());
+                        }
+                    } else {
+                        vals.push(self.eval_pattern_leaf_value(dt, item.expr(), Some(w)));
+                    }
+                }
+                vals
+            }
+            (ExprKind::Concatenation(parts), _) => {
+                self.unpacked_concat_operand_values(parts.iter().collect(), expand_rows, None)
+            }
             _ => return,
         };
-        let (_lo, _hi, w) = self
-            .module
-            .arrays
-            .get(scoped_q)
-            .copied()
-            .unwrap_or((0, 63, 32));
-        for (i, item) in elems.iter().enumerate() {
-            let mut v = self.eval_expr(item);
+        let integral = elem_type.and_then(|dt| self.integral_queue_type(dt, w));
+        let n = vals.len();
+        for (i, v) in vals.into_iter().enumerate() {
+            let mut v = Self::fit_queue_elem_to(integral, v);
             // §5.7.1: an unsized fill element takes the element width.
             if v.is_fill && !v.is_real {
                 v = v.resize(w.max(1));
@@ -3131,7 +3925,7 @@ impl Simulator {
             self.set_signal_value_by_name(&format!("{}[{}]", scoped_q, i), v);
             self.widths.insert(format!("{}[{}]", scoped_q, i), w);
         }
-        self.set_queue_size(scoped_q, elems.len() as u64);
+        self.set_queue_size(scoped_q, n as u64);
     }
 
     /// Relative leaf paths of an unpacked struct (`a`, `inner.b`, `arr[0]`).
@@ -3142,8 +3936,9 @@ impl Simulator {
         let mut out = Vec::new();
         for m in &su.members {
             for md in &m.declarators {
+                let dims = self.member_dims(&m.data_type, &md.dimensions);
                 let base = md.name.name.clone();
-                if md.dimensions.is_empty() {
+                if dims.is_empty() {
                     if let DataType::Struct(inner) = self.resolve_dt(&m.data_type) {
                         if Self::spreads_member_wise(&inner) {
                             for sfx in self.struct_leaf_suffixes(&inner) {
@@ -3153,7 +3948,7 @@ impl Simulator {
                         }
                     }
                     out.push(base);
-                } else if let Some(tups) = self.member_elem_indices(&md.dimensions) {
+                } else if let Some(tups) = self.member_elem_indices(&dims) {
                     let inner = self.unpacked_struct_of(&m.data_type);
                     for t in tups {
                         let elem = format!("{}{}", base, Self::index_suffix(&t));
@@ -3184,21 +3979,22 @@ impl Simulator {
         let mut out = Vec::new();
         for m in &su.members {
             for md in &m.declarators {
+                let dims = self.member_dims(&m.data_type, &md.dimensions);
                 let base = md.name.name.as_str();
                 let inner = self.unpacked_struct_of(&m.data_type);
-                if md.dimensions.is_empty() {
+                if dims.is_empty() {
                     if let Some(inner) = inner {
                         for (sfx, k, dt, sk) in self.struct_coll_members(&inner) {
                             out.push((format!("{}.{}", base, sfx), k, dt, sk));
                         }
                     }
-                } else if md.dimensions.len() == 1
-                    && let Some(kind) = Self::coll_kind_of(&md.dimensions)
+                } else if dims.len() == 1
+                    && let Some(kind) = Self::coll_kind_of(&dims)
                 {
-                    let string_key = self.string_keyed_dim(&md.dimensions[0]);
+                    let string_key = self.string_keyed_dim(&dims[0]);
                     out.push((base.to_string(), kind, m.data_type.clone(), string_key));
                 } else if let (Some(inner), Some(tups)) =
-                    (inner, self.member_elem_indices(&md.dimensions))
+                    (inner, self.member_elem_indices(&dims))
                 {
                     let subs = self.struct_coll_members(&inner);
                     for t in tups {
@@ -3497,6 +4293,207 @@ impl Simulator {
             .unwrap_or_else(|| Value::zero(32))
     }
 
+    /// §7.10.2.4, §7.10.2.5: `q.pop_front()` / `q.pop_back()` on a queue whose
+    /// elements are fixed-size arrays (`int q[$][2]`, `pair_t q[$]`) returns
+    /// the removed row. A row has no packed cell of its own, only its
+    /// elements, so it travels as a call returning an unpacked array does:
+    /// copied in declared order to the return store, which the caller reads
+    /// by name (`%p`, a whole-array assignment, an unpacked concatenation).
+    /// An empty queue returns a row of the element type's default (§7.10.2).
+    /// The call is evaluated once. `None`, with nothing evaluated, when `e`
+    /// is no such pop.
+    pub(super) fn pop_row_operand(&mut self, e: &Expression) -> Option<String> {
+        const RET_SNAP: &str = "__xz_ret_coll__";
+        let (obj, pop) = self.row_queue_pop_call(e)?;
+        let &(_, (jlo, jhi), w) = self.module.arrays_2d.get(&obj)?;
+        let dt = self.row_queue_elem_type(&obj)?;
+        let order: Vec<i64> = match self
+            .unpacked_decl_dims_of(&obj)
+            .and_then(|d| d.get(1).copied())
+        {
+            Some((l, r)) if l > r => (r..=l).rev().collect(),
+            _ => (jlo..=jhi).collect(),
+        };
+        let size = self.get_queue_size(&obj);
+        let idx = if pop == "pop_front" {
+            0
+        } else {
+            size.saturating_sub(1)
+        };
+        let default =
+            if super::elaborate::is_type_two_state_resolved(&dt, &self.module.typedef_types) {
+                Value::zero(w)
+            } else {
+                Value::new(w)
+            };
+        let row: Vec<Value> = order
+            .iter()
+            .map(|j| {
+                (size > 0)
+                    .then(|| self.get_signal_value_by_name(&format!("{obj}[{idx}][{j}]")))
+                    .flatten()
+                    .unwrap_or_else(|| default.clone())
+            })
+            .collect();
+        self.eval_builtin_method(&obj, &pop, &[]);
+        for (pos, v) in row.iter().enumerate() {
+            self.set_signal_value_by_name(&format!("{RET_SNAP}[{pos}]"), v.clone());
+        }
+        self.set_queue_size(RET_SNAP, row.len() as u64);
+        class_metadata!(self.module.arrays, insert(RET_SNAP.to_string(), (0, -1, w)));
+        class_metadata!(self.module.dynamic_arrays, insert(RET_SNAP.to_string()));
+        class_metadata!(self.module.var_decl_types, insert(RET_SNAP.to_string(), dt));
+        Some(RET_SNAP.to_string())
+    }
+
+    /// §7.6, §7.4.6: copy the row in the return store `src` (zero-based) to a
+    /// part of an unpacked array that `assign_pending_ret_collection` does not
+    /// take: a slice (`d[1:2]`) or a row of a fixed multi-dimensional array
+    /// (`m[1]`), pairing elements left to right. False, with nothing
+    /// written, when `lvalue` is neither or the element counts differ.
+    pub(super) fn copy_ret_row_to_part(&mut self, lvalue: &Expression, src: &str) -> bool {
+        // The selects are read once, before any element is written: a write
+        // may change what an index reads (`m[m[0][0]] = q.pop_front()`).
+        let lvalue = &self.freeze_index_chain(lvalue);
+        let targets: Vec<Expression> = match &lvalue.kind {
+            ExprKind::RangeSelect {
+                expr,
+                kind: crate::ast::expr::RangeKind::Constant,
+                left,
+                right,
+            } if self.fixed_array_operand(expr).is_some() => {
+                let (l, r) = (self.eval_expr(left), self.eval_expr(right));
+                let (Some(l), Some(r)) = (
+                    l.to_i64().filter(|_| !l.has_xz()),
+                    r.to_i64().filter(|_| !r.has_xz()),
+                ) else {
+                    return false;
+                };
+                let idx: Vec<i64> = if l <= r {
+                    (l..=r).collect()
+                } else {
+                    (r..=l).rev().collect()
+                };
+                idx.into_iter()
+                    .map(|i| {
+                        Expression::new(
+                            ExprKind::Index {
+                                expr: expr.clone(),
+                                index: Box::new(
+                                    self.value_method_arg_expr(&Self::signed_loop_val(i)),
+                                ),
+                            },
+                            lvalue.span,
+                        )
+                    })
+                    .collect()
+            }
+            ExprKind::Index { .. } => match self.unpacked_row_suffixes(lvalue) {
+                Some(sfx) => sfx
+                    .iter()
+                    .map(|s| Self::append_leaf_path(lvalue, s))
+                    .collect(),
+                None => return false,
+            },
+            _ => return false,
+        };
+        if targets.len() as u64 != self.get_queue_size(src) {
+            return false;
+        }
+        for (k, t) in targets.iter().enumerate() {
+            let v = self
+                .get_signal_value_by_name(&format!("{src}[{k}]"))
+                .unwrap_or_else(|| Value::zero(32));
+            self.assign_value(t, &v);
+        }
+        true
+    }
+
+    /// `e` with the index of each element select along its chain, and the
+    /// base of a slice, replaced by a literal of its value now, so writes
+    /// through it select the same elements however they change what an
+    /// index reads.
+    fn freeze_index_chain(&mut self, e: &Expression) -> Expression {
+        let kind = match &e.kind {
+            ExprKind::Index { expr, index } => ExprKind::Index {
+                expr: Box::new(self.freeze_index_chain(expr)),
+                index: Box::new(self.capture_index_literal(index, expr)),
+            },
+            ExprKind::RangeSelect {
+                expr,
+                kind,
+                left,
+                right,
+            } => ExprKind::RangeSelect {
+                expr: Box::new(self.freeze_index_chain(expr)),
+                kind: *kind,
+                left: left.clone(),
+                right: right.clone(),
+            },
+            _ => return e.clone(),
+        };
+        Expression::new(kind, e.span)
+    }
+
+    /// Whether `e` is a pop that [`Self::pop_row_operand`] returns a row for.
+    /// Nothing is evaluated.
+    pub(super) fn is_pop_row_call(&mut self, e: &Expression) -> bool {
+        self.row_queue_pop_call(e)
+            .is_some_and(|(obj, _)| self.module.arrays_2d.contains_key(&obj))
+    }
+
+    /// `queue_pop_call`, or a pop of an object's queue property
+    /// (`k.q.pop_front()`, `q.pop_back()` in a method of the class), whose
+    /// store is `<handle>#q`. Nothing is evaluated but the receiver's handle.
+    fn row_queue_pop_call(&mut self, e: &Expression) -> Option<(String, String)> {
+        if let Some(found) = self.queue_pop_call(e) {
+            return Some(found);
+        }
+        let ExprKind::Call { func, args } = &e.kind else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        let mname = match &func.kind {
+            ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+            ExprKind::Ident(h) if h.path.len() >= 2 => h.path.last()?.name.name.as_str(),
+            _ => return None,
+        };
+        if mname != "pop_front" && mname != "pop_back" {
+            return None;
+        }
+        let mname = mname.to_string();
+        let recv = match &func.kind {
+            ExprKind::MemberAccess { expr, .. } => (**expr).clone(),
+            ExprKind::Ident(h) => {
+                let mut recv = h.clone();
+                recv.path.pop();
+                recv.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                recv.cached_resolved_name = crate::ast::cache::NameCache::new();
+                recv.bound = crate::ast::binding::Bound::UNSET;
+                Expression::new(ExprKind::Ident(recv), func.span)
+            }
+            _ => return None,
+        };
+        let store = self.expr_assoc_name(&recv)?;
+        self.module
+            .dynamic_arrays
+            .contains(&store)
+            .then_some((store, mname))
+    }
+
+    /// The declared element type of the queue of rows stored as `obj`: a
+    /// design variable's, or an object's property's (`<handle>#q`).
+    fn row_queue_elem_type(&self, obj: &str) -> Option<DataType> {
+        if let Some(dt) = self.module.var_decl_types.get(obj) {
+            return Some(dt.clone());
+        }
+        let (h, prop) = obj.split_once('#')?;
+        let cd = self.class_prop_declarer(h.parse().ok()?, prop)?;
+        cd.property_types.get(prop).cloned()
+    }
+
     /// `q.pop_front()` / `q.pop_back()` — the queue name and which end.
     pub(super) fn queue_pop_call(&mut self, e: &Expression) -> Option<(String, String)> {
         let ExprKind::Call { func, .. } = &e.kind else {
@@ -3523,10 +4520,15 @@ impl Simulator {
             return None;
         }
         if self.module.dynamic_arrays.contains(&obj) {
-            Some((obj, mname))
-        } else {
-            None
+            return Some((obj, mname));
         }
+        // A subroutine-local queue named in the two-segment form is stored
+        // under its per-call key (`@q#3`), which the pop itself resolves to.
+        let local = self.dyn_name_lookup(&obj)?;
+        self.module
+            .dynamic_arrays
+            .contains(local)
+            .then(|| (local.to_string(), mname))
     }
 
     /// Whether `name` is a row of a declared collection whose row kind is a
@@ -3553,7 +4555,10 @@ impl Simulator {
         // §7.4.5: a queue of FIXED arrays (`int q[$][4]`) stores each row's
         // elements at `q[i][j]` — evaluating the row to one packed value
         // would land in a phantom scalar `q[i]` that no read ever visits.
-        if let Some(&(_, (jlo, jhi), _)) = self.module.arrays_2d.get(obj_name) {
+        // Dynamic dimensions can have backing bounds in arrays_2d too.
+        if let Some(&(_, (jlo, jhi), _)) = self.module.arrays_2d.get(obj_name)
+            && !self.is_queue_or_dyn_row(elem)
+        {
             // §10.9.1 / §7.6: the row pairs by position from its declared
             // left bound (`int q[$][3:1]` takes `'{1,2,3}` as q[i][3] = 1).
             let order = |me: &Self, name: &str, lo: i64, hi: i64, nth: usize| -> Vec<i64> {
@@ -3578,11 +4583,26 @@ impl Simulator {
                     return;
                 }
             }
-            if let ExprKind::AssignmentPattern(items) = &self.unpacked_pattern(arg).kind {
-                let vals: Vec<Value> = items.iter().map(|it| self.eval_expr(it.expr())).collect();
-                for (k, j) in dst.iter().enumerate() {
-                    let v = vals.get(k).cloned().unwrap_or_else(|| Value::zero(32));
-                    self.set_signal_value_by_name(&format!("{}[{}]", elem, j), v);
+            let values = match &self.unpacked_pattern(arg).kind {
+                ExprKind::AssignmentPattern(items) => {
+                    Some(items.iter().map(|it| self.eval_expr(it.expr())).collect())
+                }
+                // §10.10: an array operand contributes its elements in order.
+                ExprKind::Concatenation(parts) => {
+                    let expand_rows = self.concat_has_non_array_elements(elem);
+                    Some(self.unpacked_concat_operand_values(
+                        parts.iter().collect(),
+                        expand_rows,
+                        None,
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(values) = values {
+                let mut values = values.into_iter();
+                for j in dst {
+                    let v = values.next().unwrap_or_else(|| Value::zero(32));
+                    self.set_signal_value_by_name(&format!("{elem}[{j}]"), v);
                 }
                 return;
             }
@@ -3612,31 +4632,51 @@ impl Simulator {
         // item is one element, and a collection operand contributes all of
         // its elements. Evaluated as one packed value it left the row empty.
         let pattern = self.unpacked_pattern(arg);
-        if matches!(
-            pattern.kind,
-            ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_)
-        ) && self.is_queue_or_dyn_row(elem)
+        if matches!(pattern.kind, ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_))
+            && let Some((shape, depth)) = self.coll_shape_at(elem)
+            && depth > 0
+            && let Some(kind) = match shape.dims.get(depth) {
+                Some(Dim::Dyn) => Some(StructCollKind::Dynamic),
+                Some(Dim::Queue) => Some(StructCollKind::Queue),
+                _ => None,
+            }
         {
-            let vals = match &pattern.kind {
-                // §10.9.1: a replicated item (`'{3{7}}`) is that many items.
+            let nested = matches!(shape.dims.get(depth + 1), Some(Dim::Dyn | Dim::Queue));
+            let width = self
+                .module
+                .arrays
+                .get(obj_name)
+                .map(|&(_, _, w)| w)
+                .or_else(|| self.integral_queue_elem(obj_name).map(|(w, _, _)| w))
+                .unwrap_or(32);
+            self.register_coll_name(elem, kind, width, false);
+
+            let values = match &pattern.kind {
                 ExprKind::AssignmentPattern(items) => {
                     let items = self.pattern_ordered(items);
-                    Some(items.iter().map(|e| self.eval_expr(e)).collect::<Vec<_>>())
+                    if nested {
+                        for (j, value) in items.iter().enumerate() {
+                            self.queue_store_elem(elem, &format!("{elem}[{j}]"), value);
+                        }
+                        self.set_queue_size(elem, items.len() as u64);
+                        return;
+                    }
+                    // Snapshot the row's expressions before overwriting its cells.
+                    items.iter().map(|e| self.eval_expr(e)).collect::<Vec<_>>()
                 }
                 ExprKind::Concatenation(parts) => {
-                    Some(self.unpacked_concat_operand_values(parts.iter().collect()))
+                    let expand_rows = self.concat_has_non_array_elements(elem);
+                    self.unpacked_concat_operand_values(parts.iter().collect(), expand_rows, None)
                 }
-                _ => None,
+                _ => unreachable!("validated collection value"),
             };
-            if let Some(vals) = vals {
-                let n = vals.len();
-                for (j, v) in vals.into_iter().enumerate() {
-                    let v = self.fit_queue_push_elem(elem, v);
-                    self.set_signal_value_by_name(&format!("{}[{}]", elem, j), v);
-                }
-                self.set_queue_size(elem, n as u64);
-                return;
+            let size = values.len();
+            for (j, value) in values.into_iter().enumerate() {
+                let value = self.fit_queue_push_elem(elem, value);
+                self.set_signal_value_by_name(&format!("{elem}[{j}]"), value);
             }
+            self.set_queue_size(elem, size as u64);
+            return;
         }
         // §7.10 / §7.8: pushing an ASSOCIATIVE-array value (a queue of
         // associative arrays, `int q[$][string]`) copies the source's entries
@@ -3706,8 +4746,12 @@ impl Simulator {
         let mut val = self.queue_eval_arg(obj_name, arg);
         // §5.7.1: an unsized fill (`q.push_back('1)`) takes the element's
         // width, not one bit.
+        // A real element converts it at that one bit (§6.12.1), not at the
+        // element's 64-bit storage width.
         if val.is_fill && !val.is_real {
-            if let Some(&(_, _, w)) = self.module.arrays.get(obj_name) {
+            if self.coll_elem_is_real(obj_name) {
+                val = Value::from_f64(val.to_f64());
+            } else if let Some(&(_, _, w)) = self.module.arrays.get(obj_name) {
                 if w > 0 {
                     val = val.resize(w);
                 }
@@ -3769,7 +4813,7 @@ impl Simulator {
     }
 
     /// Fit `val` to the integral element type `info` (`integral_queue_elem`).
-    fn fit_queue_elem_to(info: Option<(u32, bool, bool)>, val: Value) -> Value {
+    pub(super) fn fit_queue_elem_to(info: Option<(u32, bool, bool)>, val: Value) -> Value {
         let Some((w, signed, two_state)) = info else {
             return val;
         };
@@ -3896,9 +4940,10 @@ impl Simulator {
     /// packed struct or union.
     pub(super) fn integral_dt(dt: &DataType) -> bool {
         match dt {
-            DataType::IntegerVector { .. } | DataType::IntegerAtom { .. } | DataType::Enum(_) => {
-                true
-            }
+            DataType::IntegerVector { .. }
+            | DataType::IntegerAtom { .. }
+            | DataType::Implicit { .. }
+            | DataType::Enum(_) => true,
             DataType::Struct(su) => su.packed,
             _ => false,
         }
@@ -3966,17 +5011,12 @@ impl Simulator {
         else {
             return self.static_integral_queue_elem(coll);
         };
-        if !integral(self.resolve_dt_ref(dt)) {
-            return None;
-        }
-        let w = self
-            .module
-            .arrays
-            .get(coll)
-            .map(|t| t.2)
-            .filter(|w| *w > 0)?;
-        Some((
-            w,
+        self.integral_queue_type(dt, self.module.arrays.get(coll)?.2)
+    }
+
+    fn integral_queue_type(&self, dt: &DataType, width: u32) -> Option<(u32, bool, bool)> {
+        (width > 0 && Self::integral_dt(self.resolve_dt_ref(dt))).then(|| (
+            width,
             self.type_is_signed_concrete(dt),
             super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types),
         ))
@@ -3988,6 +5028,566 @@ impl Simulator {
         crate::compiler::packed_assignment_pattern_plan::types_match(member_dt, key_dt, self)
     }
 
+    fn pattern_subarray_matches(
+        &mut self,
+        elem_dt: &DataType,
+        rest: &[Vec<i64>],
+        key_dt: &DataType,
+    ) -> bool {
+        let DataType::TypeReference {
+            name, dimensions, ..
+        } = key_dt
+        else {
+            return false;
+        };
+        if !dimensions.is_empty() {
+            return false;
+        }
+        let key_str = if name.has_scope() {
+            name.qualified()
+        } else if let Some((scoped, _)) = self.lookup_hint_scoped_typedef(&name.name.name) {
+            scoped
+        } else {
+            name.name.name.clone()
+        };
+        let Some(unpacked) = self.typedef_unpacked_dims_of(&key_str) else {
+            return false;
+        };
+        if unpacked.len() != rest.len() {
+            return false;
+        }
+        let Some(key_lists) = self.member_dim_indices(&unpacked) else {
+            return false;
+        };
+        if key_lists != rest {
+            return false;
+        }
+        let Some(target) = self.lookup_typedef_target(&key_str) else {
+            return false;
+        };
+        let leaf_elem = self.leaf_elem_type(elem_dt);
+        self.pattern_type_matches(&leaf_elem, &target)
+    }
+
+    fn is_value_name_in_scope(&self, name: &str) -> bool {
+        if self.frame_scalar_shadows(name)
+            || self.module.parameters.contains_key(name)
+            || self.signals.contains_key(name)
+            || self.signal_name_to_id.contains_key(name)
+        {
+            return true;
+        }
+        let hint = self.name_resolve_hint.borrow();
+        let Some(mut scope) = hint.as_deref() else {
+            return false;
+        };
+        loop {
+            let key = format!("{scope}.{name}");
+            if self.module.parameters.contains_key(&key)
+                || self.signals.contains_key(&key)
+                || self.signal_name_to_id.contains_key(&key)
+            {
+                return true;
+            }
+            let Some((outer, _)) = scope.rsplit_once('.') else {
+                return false;
+            };
+            scope = outer;
+        }
+    }
+
+    pub(super) fn lookup_hint_scoped_typedef(&self, name: &str) -> Option<(String, DataType)> {
+        let hint = self.name_resolve_hint.borrow();
+        let mut scope = hint.as_deref()?;
+        loop {
+            let key = format!("{scope}.{name}");
+            if let Some(dt) = self.module.typedef_types.get(&key) {
+                return Some((key, dt.clone()));
+            }
+            let Some((outer, _)) = scope.rsplit_once('.') else {
+                return None;
+            };
+            scope = outer;
+        }
+    }
+
+    pub(super) fn resolve_type_binding_dt(&self, bound: &str) -> Option<DataType> {
+        let b = bound.trim();
+        if b.is_empty() {
+            return None;
+        }
+        let span = crate::ast::Span::dummy();
+        let builtin = match b {
+            "bit" => Some(DataType::IntegerVector {
+                kind: crate::ast::types::IntegerVectorType::Bit,
+                signing: None,
+                dimensions: Vec::new(),
+                span,
+            }),
+            "logic" => Some(DataType::IntegerVector {
+                kind: crate::ast::types::IntegerVectorType::Logic,
+                signing: None,
+                dimensions: Vec::new(),
+                span,
+            }),
+            "reg" => Some(DataType::IntegerVector {
+                kind: crate::ast::types::IntegerVectorType::Reg,
+                signing: None,
+                dimensions: Vec::new(),
+                span,
+            }),
+            "byte" => Some(DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::Byte,
+                signing: None,
+                span,
+            }),
+            "shortint" => Some(DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::ShortInt,
+                signing: None,
+                span,
+            }),
+            "int" => Some(DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::Int,
+                signing: None,
+                span,
+            }),
+            "longint" => Some(DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::LongInt,
+                signing: None,
+                span,
+            }),
+            "integer" => Some(DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::Integer,
+                signing: None,
+                span,
+            }),
+            "time" => Some(DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::Time,
+                signing: None,
+                span,
+            }),
+            "real" => Some(DataType::Real {
+                kind: crate::ast::types::RealType::Real,
+                span,
+            }),
+            "shortreal" => Some(DataType::Real {
+                kind: crate::ast::types::RealType::ShortReal,
+                span,
+            }),
+            "realtime" => Some(DataType::Real {
+                kind: crate::ast::types::RealType::RealTime,
+                span,
+            }),
+            "string" => Some(DataType::Simple {
+                kind: crate::ast::types::SimpleType::String,
+                span,
+            }),
+            _ => None,
+        };
+        if builtin.is_some() {
+            return builtin;
+        }
+        if let Some((_, dt)) = self.lookup_hint_scoped_typedef(b) {
+            return Some(dt);
+        }
+        if let Some(dt) = self.lookup_typedef_target(b) {
+            return Some(dt);
+        }
+        let src = format!("typedef {b} __xezim_tp_t;");
+        let tokens = crate::lexer::Lexer::new(&src).tokenize();
+        let mut parser = sv_parser::parse::Parser::new(tokens);
+        let cu = parser.parse_source_text();
+        if parser
+            .diagnostics()
+            .iter()
+            .any(|d| d.severity == sv_parser::diagnostics::Severity::Error)
+        {
+            return None;
+        }
+        for desc in cu.descriptions {
+            if let crate::ast::Description::TypedefDecl(td) = desc {
+                return Some(td.data_type);
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_type_key_name(&self, name: &str) -> Option<DataType> {
+        if self.is_value_name_in_scope(name) {
+            return None;
+        }
+        if name.contains("::") {
+            if self.module.parameters.contains_key(name) {
+                return None;
+            }
+            if let Some(bare) = crate::sv_parser::strip_unit_scope_name(name) {
+                if self.module.typedef_types.contains_key(name) {
+                    return Some(crate::compiler::packed_assignment_pattern_plan::type_ref(
+                        name,
+                    ));
+                }
+                if !self.is_value_name_in_scope(bare)
+                    && self.module.typedef_types.contains_key(bare)
+                {
+                    return Some(crate::compiler::packed_assignment_pattern_plan::type_ref(
+                        bare,
+                    ));
+                }
+                return None;
+            }
+            return self.module.typedef_types.contains_key(name).then(|| {
+                crate::compiler::packed_assignment_pattern_plan::scoped_type_ref(name)
+            });
+        }
+        if let Some((scoped_key, _)) = self.lookup_hint_scoped_typedef(name) {
+            return Some(crate::compiler::packed_assignment_pattern_plan::type_ref(
+                &scoped_key,
+            ));
+        }
+        if let Some(bound) = self.resolve_type_param_binding(name) {
+            return self.resolve_type_binding_dt(&bound);
+        }
+        self.lookup_typedef_target(name)
+            .map(|_| crate::compiler::packed_assignment_pattern_plan::type_ref(name))
+    }
+
+    /// Resolve a `Class#(args)::td`, `pkg::Class#(args)::td`,
+    /// `Class#(args)::Inner::td`, or `alias::td` (where `alias` is a typedef of
+    /// a class specialization) expression to its concrete `DataType` (§8.25.1).
+    pub(super) fn resolve_specialized_class_typedef_expr(
+        &self,
+        expr: &Expression,
+    ) -> Option<DataType> {
+        let resolve_typedef_alias_spec = |head_name: &str| -> Option<(String, String)> {
+            let mut alias_name = head_name.to_string();
+            for _ in 0..16 {
+                let DataType::TypeReference {
+                    name: tn,
+                    type_args,
+                    dimensions,
+                    ..
+                } = self.lookup_typedef_target(&alias_name)?
+                else {
+                    return None;
+                };
+                if !dimensions.is_empty() {
+                    return None;
+                }
+                let target_cls = if tn.has_scope() {
+                    tn.qualified()
+                } else {
+                    tn.name.name.clone()
+                };
+                if !type_args.is_empty() && self.module.classes.contains_key(&target_cls) {
+                    let frags: Vec<String> = type_args
+                        .iter()
+                        .filter_map(|a| self.expr_to_spec_fragment(a))
+                        .collect();
+                    return Some((target_cls, frags.join(",")));
+                }
+                if tn.scopes.is_empty() && type_args.is_empty() {
+                    alias_name = tn.name.name;
+                    continue;
+                }
+                return None;
+            }
+            None
+        };
+
+        let (leaf, mut tail, spec_hit): (&str, Vec<&str>, Option<(String, String)>) =
+            match &expr.kind {
+                ExprKind::MemberAccess {
+                    expr: parent,
+                    member: leaf_id,
+                } => {
+                    let mut tail: Vec<&str> = Vec::new();
+                    let mut cur = parent.as_ref();
+                    let mut spec_hit: Option<(String, String)> = None;
+                    for _ in 0..16 {
+                        match &cur.kind {
+                            ExprKind::Specialization {
+                                base,
+                                type_args_text,
+                            } => {
+                                let base_name = match &base.kind {
+                                    ExprKind::Ident(h)
+                                        if h.root.is_none()
+                                            && h.path.len() == 1
+                                            && h.path[0].selects.is_empty() =>
+                                    {
+                                        h.path[0].name.name.clone()
+                                    }
+                                    _ => crate::compiler::packed_assignment_pattern_plan::scoped_name_key(
+                                        base,
+                                    )?,
+                                };
+                                spec_hit = Some((base_name, type_args_text.clone()));
+                                break;
+                            }
+                            ExprKind::MemberAccess { expr: inner, member } => {
+                                tail.push(member.name.as_str());
+                                cur = inner.as_ref();
+                            }
+                            ExprKind::Ident(h)
+                                if h.root.is_none()
+                                    && h.path.len() == 1
+                                    && h.path[0].selects.is_empty() =>
+                            {
+                                spec_hit = resolve_typedef_alias_spec(&h.path[0].name.name);
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    (leaf_id.name.as_str(), tail, spec_hit)
+                }
+                ExprKind::Ident(h)
+                    if h.root.is_none()
+                        && h.path.len() >= 2
+                        && h.path.iter().all(|s| s.selects.is_empty()) =>
+                {
+                    let leaf = h.path.last()?.name.name.as_str();
+                    let head = h.path[0].name.name.as_str();
+                    let tail: Vec<&str> = h.path[1..h.path.len() - 1]
+                        .iter()
+                        .rev()
+                        .map(|s| s.name.name.as_str())
+                        .collect();
+                    (leaf, tail, resolve_typedef_alias_spec(head))
+                }
+                _ => return None,
+            };
+        let (mut cls_name, raw_sig) = spec_hit?;
+        if !tail.is_empty() {
+            tail.reverse();
+            for seg in tail {
+                cls_name.push_str("::");
+                cls_name.push_str(seg);
+            }
+        }
+        let orig_cls_name = cls_name.clone();
+        if !self.module.classes.contains_key(&cls_name)
+            && let Some((_, rest)) = cls_name.split_once("::")
+            && self.module.classes.contains_key(rest)
+        {
+            cls_name = rest.to_string();
+        }
+        if !self.module.classes.contains_key(&cls_name) {
+            return None;
+        }
+        let canon_sig = self.canonicalize_spec_sig(&cls_name, &raw_sig);
+
+        // Walk `cls_name` and its `extends` chain to find `leaf` in `typedef_targets`.
+        let mut cur_cls = cls_name.clone();
+        for _ in 0..32 {
+            let cd = self.module.classes.get(&cur_cls)?;
+            let bare_cls = cur_cls.rsplit_once("::").map_or(cur_cls.as_str(), |(_, r)| r);
+            let target = cd
+                .typedef_targets
+                .get(leaf)
+                .or_else(|| cd.typedef_targets.get(&format!("{cur_cls}::{leaf}")))
+                .or_else(|| {
+                    (bare_cls != cur_cls)
+                        .then(|| cd.typedef_targets.get(&format!("{bare_cls}::{leaf}")))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (cur_cls == cls_name && orig_cls_name != cls_name)
+                        .then(|| cd.typedef_targets.get(&format!("{orig_cls_name}::{leaf}")))
+                        .flatten()
+                });
+            if let Some(target) = target {
+                let cur_sig = self
+                    .ancestor_spec(&cls_name, &canon_sig, &cur_cls)
+                    .unwrap_or_else(|| canon_sig.clone());
+                let spec_args = Self::split_spec_args(&cur_sig);
+
+                // §8.25: `typedef T cw_t;` where `T` is a class type parameter.
+                if let DataType::TypeReference {
+                    name: tn,
+                    dimensions,
+                    type_args,
+                    ..
+                } = target
+                    && tn.scopes.is_empty()
+                    && type_args.is_empty()
+                    && cd.type_param_names.iter().any(|p| p == &tn.name.name)
+                    && let Some(pos) = cd.param_order.iter().position(|p| p == &tn.name.name)
+                    && let Some(arg) = spec_args.get(pos)
+                    && let Some(mut bound_dt) = self.resolve_type_binding_dt(arg)
+                {
+                    if !dimensions.is_empty() {
+                        match &mut bound_dt {
+                            DataType::IntegerVector {
+                                dimensions: bd, ..
+                            }
+                            | DataType::Implicit { dimensions: bd, .. }
+                            | DataType::TypeReference { dimensions: bd, .. } => {
+                                let mut merged = dimensions.clone();
+                                merged.extend(bd.drain(..));
+                                *bd = merged;
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Some(bound_dt);
+                }
+
+                // §8.25: `typedef logic [W-1:0] vec_t;` where packed dims
+                // reference a value parameter of the specialized class.
+                let has_value_params = cd
+                    .param_order
+                    .iter()
+                    .any(|p| !cd.type_param_names.iter().any(|tp| tp == p));
+                if has_value_params && Self::data_type_has_packed_dims(target) {
+                    let mut val_params: HashMap<String, Value> = HashMap::default();
+                    for (pn, init) in &cd.param_defaults {
+                        if let Some(init) = init
+                            && let Some(v) = super::elaborate::const_eval_i64_with_params(
+                                init,
+                                Some(&self.module.parameters),
+                            )
+                        {
+                            let mut val = Value::from_u64(v as u64, 32);
+                            val.is_signed = true;
+                            val_params.insert(pn.clone(), val);
+                        }
+                    }
+                    for (i, arg) in spec_args.iter().enumerate() {
+                        if let Some(pn) = cd.param_order.get(i)
+                            && !cd.type_param_names.iter().any(|tp| tp == pn)
+                            && let Ok(v) = arg.trim().parse::<i64>()
+                        {
+                            let mut val = Value::from_u64(v as u64, 32);
+                            val.is_signed = true;
+                            val_params.insert(pn.clone(), val);
+                        }
+                    }
+                    if !val_params.is_empty() {
+                        return Some(Self::fold_packed_dims_with_params(target, &val_params));
+                    }
+                }
+                return Some(target.clone());
+            }
+            let Some(next) = cd.extends.as_ref() else {
+                break;
+            };
+            cur_cls = next.clone();
+        }
+        None
+    }
+
+    fn data_type_has_packed_dims(dt: &DataType) -> bool {
+        match dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. } => !dimensions.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn fold_packed_dims_with_params(
+        dt: &DataType,
+        params: &HashMap<String, Value>,
+    ) -> DataType {
+        let fold_dims = |dims: &[crate::ast::types::PackedDimension]| {
+            dims.iter()
+                .map(|d| match d {
+                    crate::ast::types::PackedDimension::Range { left, right, span } => {
+                        let l = super::elaborate::const_eval_i64_with_params(left, Some(params))
+                            .map(|v| {
+                                Box::new(Expression::new(
+                                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                                        size: None,
+                                        signed: true,
+                                        base: crate::ast::expr::NumberBase::Decimal,
+                                        value: v.to_string(),
+                                        cached_val: Default::default(),
+                                    }),
+                                    left.span,
+                                ))
+                            })
+                            .unwrap_or_else(|| left.clone());
+                        let r = super::elaborate::const_eval_i64_with_params(right, Some(params))
+                            .map(|v| {
+                                Box::new(Expression::new(
+                                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                                        size: None,
+                                        signed: true,
+                                        base: crate::ast::expr::NumberBase::Decimal,
+                                        value: v.to_string(),
+                                        cached_val: Default::default(),
+                                    }),
+                                    right.span,
+                                ))
+                            })
+                            .unwrap_or_else(|| right.clone());
+                        crate::ast::types::PackedDimension::Range {
+                            left: l,
+                            right: r,
+                            span: *span,
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect()
+        };
+        let mut out = dt.clone();
+        match &mut out {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. } => {
+                *dimensions = fold_dims(dimensions);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub(super) fn array_pattern_type_key<'a>(
+        &self,
+        item: &'a AssignmentPatternItem,
+    ) -> Option<(DataType, &'a Expression)> {
+        match item {
+            AssignmentPatternItem::Typed(dt, e) => Some((dt.clone(), e)),
+            AssignmentPatternItem::Named(id, e) => {
+                if self.is_value_name_in_scope(&id.name) {
+                    return None;
+                }
+                if let Some(tk) = id.type_key.as_deref() {
+                    return self.resolve_type_key_name(tk).map(|dt| (dt, e));
+                }
+                self.resolve_type_key_name(&id.name).map(|dt| (dt, e))
+            }
+            AssignmentPatternItem::Keyed(k, e) => {
+                if !matches!(k.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
+                    return None;
+                }
+                if let ExprKind::Ident(h) = &k.kind
+                    && h.path.len() == 1
+                    && h.root.is_none()
+                {
+                    let n = h.path[0].name.name.as_str();
+                    return self.resolve_type_key_name(n).map(|dt| (dt, e));
+                }
+                let root = Self::expr_root_first_seg(k);
+                if root.is_some_and(|r| {
+                    self.is_value_name_in_scope(r) || self.module.var_decl_types.contains_key(r)
+                }) {
+                    return None;
+                }
+                if let Some(key) = crate::compiler::packed_assignment_pattern_plan::scoped_name_key(k)
+                    && let Some(dt) = self.resolve_type_key_name(&key)
+                {
+                    return Some((dt, e));
+                }
+                self.resolve_specialized_class_typedef_expr(k)
+                    .map(|dt| (dt, e))
+            }
+            _ => None,
+        }
+    }
+
     /// Element expressions of ONE array dimension, in the order of `indices`.
     /// Resolves the §10.9.1 forms: positional items, `N{expr}` replication,
     /// `index:expr` keys, and `default:expr` for whatever is left over.
@@ -3996,22 +5596,34 @@ impl Simulator {
         items: &'a [AssignmentPatternItem],
         indices: &[i64],
     ) -> Vec<Option<&'a Expression>> {
+        self.pattern_elems_inner(items, indices, None)
+    }
+
+    /// Like [`Self::pattern_elems`], also matching `type:expr` keys against
+    /// `elem_dt` before falling back to `default:expr` (§10.9.1).
+    pub(super) fn pattern_elems_for_type<'a>(
+        &mut self,
+        items: &'a [AssignmentPatternItem],
+        indices: &[i64],
+        elem_dt: &DataType,
+    ) -> Vec<Option<&'a Expression>> {
+        self.pattern_elems_inner(items, indices, Some(elem_dt))
+    }
+
+    fn pattern_elems_inner<'a>(
+        &mut self,
+        items: &'a [AssignmentPatternItem],
+        indices: &[i64],
+        elem_dt: Option<&DataType>,
+    ) -> Vec<Option<&'a Expression>> {
         let n = indices.len();
         let mut out: Vec<Option<&Expression>> = vec![None; n];
+        let mut typed: Option<&Expression> = None;
         let mut default: Option<&Expression> = None;
         let mut pos = 0usize;
         for item in items {
             match item {
                 AssignmentPatternItem::Default(e) => default = Some(e),
-                AssignmentPatternItem::Keyed(_, _) | AssignmentPatternItem::Named(_, _) => {
-                    let Some(k) = self.array_pattern_key(item) else {
-                        continue;
-                    };
-                    let ki = self.eval_expr(&k).to_i64().unwrap_or(0);
-                    if let Some(p) = indices.iter().position(|&i| i == ki) {
-                        out[p] = Some(item.expr());
-                    }
-                }
                 AssignmentPatternItem::Ordered(e) => {
                     if let ExprKind::Replication { count, exprs } = &e.kind {
                         let c = self.eval_expr(count).to_u64().unwrap_or(0) as usize;
@@ -4028,42 +5640,53 @@ impl Simulator {
                         pos += 1;
                     }
                 }
-                _ => {}
+                AssignmentPatternItem::Typed(key_dt, e) => {
+                    if let Some(edt) = elem_dt
+                        && self.pattern_type_matches(edt, key_dt)
+                    {
+                        typed = Some(e);
+                    }
+                }
+                AssignmentPatternItem::Keyed(k, e) => {
+                    if matches!(k.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. })
+                        && let Some((key_dt, _)) = self.array_pattern_type_key(item)
+                    {
+                        if let Some(edt) = elem_dt
+                            && self.pattern_type_matches(edt, &key_dt)
+                        {
+                            typed = Some(e);
+                        }
+                        continue;
+                    }
+                    let ki = self.eval_expr(k).to_i64().unwrap_or(0);
+                    if let Some(p) = indices.iter().position(|&i| i == ki) {
+                        out[p] = Some(e);
+                    }
+                }
+                AssignmentPatternItem::Named(id, e) => {
+                    if let Some((key_dt, _)) = self.array_pattern_type_key(item) {
+                        if let Some(edt) = elem_dt
+                            && self.pattern_type_matches(edt, &key_dt)
+                        {
+                            typed = Some(e);
+                        }
+                        continue;
+                    }
+                    let key_expr = crate::compiler::packed_assignment_pattern_plan::ident_expr(id);
+                    let ki = self.eval_expr(&key_expr).to_i64().unwrap_or(0);
+                    if let Some(p) = indices.iter().position(|&i| i == ki) {
+                        out[p] = Some(e);
+                    }
+                }
             }
         }
+        let fallback = typed.or(default);
         for slot in out.iter_mut() {
             if slot.is_none() {
-                *slot = default;
+                *slot = fallback;
             }
         }
         out
-    }
-
-    /// Assign `e` to every leaf of the sub-array `base` spanning `dims`
-    /// (`m = '{default:0}` on a multi-dimensional array). An unpacked array
-    /// value supplies the elements of the first sub-array it matches
-    /// (§10.9.1, §10.10); `descending` orders its elements.
-    pub(super) fn fill_dims(
-        &mut self,
-        base: &str,
-        dims: &[(i64, i64)],
-        dt: &DataType,
-        e: &Expression,
-        descending: &[bool],
-    ) {
-        if dims.is_empty() {
-            self.assign_pattern_or_leaf(base, dt, e);
-            return;
-        }
-        if self.assign_array_item_dims(base, dims, descending, dt, e) {
-            return;
-        }
-        let (lo, hi) = dims[0];
-        let inner_desc = descending.get(1..).unwrap_or(&[]);
-        for i in lo..=hi {
-            let target = format!("{}[{}]", base, i);
-            self.fill_dims(&target, &dims[1..], dt, e, inner_desc);
-        }
     }
 
     /// Spread an assignment pattern across a FIXED unpacked array of any rank
@@ -4077,30 +5700,18 @@ impl Simulator {
         items: &[AssignmentPatternItem],
         descending: &[bool],
     ) {
-        let (lo, hi) = dims[0];
-        // §10.10: positional items fill the LEFT bound first, so a
-        // descending dimension (`[1:0]`) takes its first item at index 1.
-        let indices: Vec<i64> = if descending.first().copied().unwrap_or(false) {
-            (lo..=hi).rev().collect()
-        } else {
-            (lo..=hi).collect()
-        };
-        let inner_desc = descending.get(1..).unwrap_or(&[]);
-        let elems = self.pattern_elems(items, &indices);
-        for (k, e) in elems.into_iter().enumerate() {
-            let Some(e) = e else { continue };
-            let target = format!("{}[{}]", base, indices[k]);
-            if dims.len() > 1 {
-                match &self.unpacked_pattern(e).kind {
-                    ExprKind::AssignmentPattern(sub) if !sub.is_empty() => {
-                        self.assign_pattern_array(&target, &dims[1..], dt, sub, inner_desc);
-                    }
-                    _ => self.fill_dims(&target, &dims[1..], dt, e, inner_desc),
+        let lists: Vec<Vec<i64>> = dims
+            .iter()
+            .enumerate()
+            .map(|(k, &(lo, hi))| {
+                if descending.get(k).copied().unwrap_or(false) {
+                    (lo..=hi).rev().collect()
+                } else {
+                    (lo..=hi).collect()
                 }
-            } else {
-                self.assign_pattern_or_leaf(&target, dt, e);
-            }
-        }
+            })
+            .collect();
+        self.assign_pattern_items_over_dims(base, dt, &lists, items);
     }
 
     /// §10.9.1 — the index expression of a keyed array-pattern item.
@@ -4115,15 +5726,13 @@ impl Simulator {
     /// denotes a type is a type key (`'{ byte_t : 3 }`), not an index, and is
     /// not read here.
     fn array_pattern_key(&self, item: &AssignmentPatternItem) -> Option<Expression> {
+        if self.array_pattern_type_key(item).is_some() {
+            return None;
+        }
         match item {
             AssignmentPatternItem::Keyed(k, _) => Some(k.clone()),
             AssignmentPatternItem::Named(id, _) => {
-                let n = id.name.as_str();
-                let is_type = !self.module.parameters.contains_key(n)
-                    && !self.signals.contains_key(n)
-                    && self.lookup_typedef_target(n).is_some();
-                (!is_type)
-                    .then(|| crate::compiler::packed_assignment_pattern_plan::ident_expr(id))
+                Some(crate::compiler::packed_assignment_pattern_plan::ident_expr(id))
             }
             _ => None,
         }
@@ -4217,14 +5826,18 @@ impl Simulator {
             let mut wrote = false;
             for item in items {
                 if let AssignmentPatternItem::Default(e) = item {
-                    self.module
-                        .assoc_defaults
-                        .insert(base.to_string(), e.clone());
+                    class_metadata!(
+                        self.module.assoc_defaults,
+                        insert(base.to_string(), e.clone())
+                    );
                     wrote = true;
                 } else if let Some(k) = self.array_pattern_key(item) {
                     let kv = self.eval_expr(&k);
                     let key = self.assoc_key_str(base, &kv);
-                    self.assign_pattern_or_leaf(&format!("{}[{}]", base, key), &dt, item.expr());
+                    let elem = format!("{}[{}]", base, key);
+                    if !self.assign_coll_row_item(base, &elem, &dt, item.expr()) {
+                        self.assign_pattern_or_leaf(&elem, &dt, item.expr());
+                    }
                     wrote = true;
                 }
             }
@@ -4239,7 +5852,10 @@ impl Simulator {
                 return false;
             }
             for (i, e) in exprs.iter().enumerate() {
-                self.assign_pattern_or_leaf(&format!("{}[{}]", base, i), &dt, e);
+                let elem = format!("{}[{}]", base, i);
+                if !self.assign_coll_row_item(base, &elem, &dt, e) {
+                    self.assign_pattern_or_leaf(&elem, &dt, e);
+                }
             }
             self.set_queue_size(base, exprs.len() as u64);
             return true;
@@ -4279,7 +5895,7 @@ impl Simulator {
                 let pet = self.p_elem_type(base);
                 pet.is_some()
             } {
-                self.module.dynamic_arrays.insert(base.to_string());
+                class_metadata!(self.module.dynamic_arrays, insert(base.to_string()));
                 let exprs = self.pattern_ordered(items);
                 if exprs.is_empty() {
                     return false;
@@ -4333,23 +5949,27 @@ impl Simulator {
         false
     }
 
-    /// §10.9.1, §10.10, §7.6: a pattern written to a ROW of a fixed
-    /// multi-dimensional unpacked array (`c[0] = '{V, V}` on
-    /// `logic [39:0] c [2][2]`, `d[1] = '{'{..}, '{..}}` on `d [2][2][2]`).
-    /// Each element is its own signal, so the pattern spreads over the
-    /// dimensions left below the selected indices, as a whole-array pattern
-    /// does. Without this the row was stored as one packed value under a name
-    /// with no storage, and every element read x. False when the target is
-    /// not such a row or an index is not a known in-range value, leaving the
-    /// other paths to it.
-    pub(super) fn assign_unpacked_row_pattern(
-        &mut self,
-        lvalue: &Expression,
-        items: &[AssignmentPatternItem],
-    ) -> bool {
-        if items.is_empty() {
-            return false;
-        }
+    /// §10.9.1, §10.10, §7.6: a row value written to a ROW of an unpacked
+    /// array: a row of a fixed multi-dimensional array (`c[0] = '{V, V}` on
+    /// `logic [39:0] c [2][2]`, `d[1] = '{'{..}, '{..}}` on `d [2][2][2]`,
+    /// `m[1] = {3, 4}` on `int m[3][2]`), or an element of a queue, dynamic
+    /// array or associative array whose elements are fixed-size arrays
+    /// (`q[0] = '{1, 2}` on `int q[$][2]`, `aa["k"] = p` on `pair_t
+    /// aa[string]`). Each element is its own signal, so the value spreads
+    /// over the dimensions left below the selected indices, as a whole-array
+    /// pattern does. Without this the row was stored as one packed value under
+    /// a name with no storage, and every element read x or 0. The value is an
+    /// assignment pattern or an unpacked array concatenation and, for an
+    /// element of a collection, also an array of the row's shape (see
+    /// `assign_fixed_row`). False when the target is not such a row or an
+    /// index is not a known in-range value, leaving the other paths to it.
+    pub(super) fn assign_unpacked_row(&mut self, lvalue: &Expression, rvalue: &Expression) -> bool {
+        let rvalue = self.unpacked_pattern(rvalue);
+        let row_value = match &rvalue.kind {
+            ExprKind::AssignmentPattern(items) => !items.is_empty(),
+            ExprKind::Concatenation(parts) => !parts.is_empty(),
+            _ => false,
+        };
         let mut idx_exprs: Vec<&Expression> = Vec::new();
         let mut cur = lvalue;
         while let ExprKind::Index { expr, index } = &cur.kind {
@@ -4367,12 +5987,15 @@ impl Simulator {
         }
         idx_exprs.reverse();
         let name = self.resolve_hier_name(h).into_owned();
+        if self.module.dynamic_arrays.contains(&name) || self.is_associative_array(&name) {
+            return self.assign_coll_fixed_row(&name, &idx_exprs, rvalue, row_value);
+        }
+        if !row_value {
+            return false;
+        }
         // Any fixed element type, unpacked structs included: the spread
         // below takes a struct element's pattern member-wise, as the
         // whole-array spread does.
-        if self.module.dynamic_arrays.contains(&name) || self.is_associative_array(&name) {
-            return false;
-        }
         let Some(dims) = self.foreach_dims(&name) else {
             return false;
         };
@@ -4412,8 +6035,350 @@ impl Simulator {
             None => vec![false; dims.len() - k],
         };
         let base = Self::elem_name(&name, &idx);
-        self.assign_pattern_array(&base, &dims[k..], &dt, items, &descending);
+        self.assign_fixed_row(&base, &dims[k..], &descending, &dt, rvalue)
+    }
+
+    /// §7.4.5: the dimensions of one element of the collection `name` (a
+    /// queue, dynamic array or associative array) when that element is a
+    /// fixed-size unpacked array (`int q[$][2]`, or `pair_t aa[string]` with
+    /// `typedef int pair_t[2]`): each dimension's `(lo, hi)` bounds, outermost
+    /// first, and whether it is declared descending (`[2:1]`). `None` for any
+    /// other collection.
+    pub(super) fn coll_fixed_row_dims(&self, name: &str) -> Option<(Vec<(i64, i64)>, Vec<bool>)> {
+        let Some((shape, 0)) = self.coll_shape_at(name) else {
+            return None;
+        };
+        let (outer, row) = shape.dims.split_first()?;
+        if matches!(outer, Dim::Fixed(_)) || row.is_empty() {
+            return None;
+        }
+        let dims: Vec<(i64, i64)> = row
+            .iter()
+            .map(|d| match d {
+                Dim::Fixed(Some(b)) => Some(*b),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let descending = match self.unpacked_decl_dims_of(name) {
+            Some(d) if d.len() == shape.dims.len() => d[1..].iter().map(|&(l, r)| l > r).collect(),
+            _ => vec![false; dims.len()],
+        };
+        Some((dims, descending))
+    }
+
+    /// §7.4.5, §10.9.1: one item of a pattern written to a whole queue,
+    /// dynamic array or associative array `coll` whose elements are
+    /// fixed-size arrays (`q = '{'{1, 2}, p}`) is a whole row: spread it over
+    /// the row `elem` (`assign_fixed_row`). False when `coll` has no such
+    /// rows or the item is no row value, for the element-wise path.
+    fn assign_coll_row_item(
+        &mut self,
+        coll: &str,
+        elem: &str,
+        dt: &DataType,
+        item: &Expression,
+    ) -> bool {
+        if self.is_queue_or_dyn_row(elem) {
+            self.queue_store_elem(coll, elem, item);
+            return true;
+        }
+        let Some((dims, descending)) = self.coll_fixed_row_dims(coll) else {
+            return false;
+        };
+        let dt = self.leaf_elem_type(dt);
+        self.assign_fixed_row(elem, &dims, &descending, &dt, item)
+    }
+
+    /// The index lists of each dimension of a fixed-size row, from its
+    /// declared left bound to its right one (`descending` per dimension).
+    fn fixed_row_lists(dims: &[(i64, i64)], descending: &[bool]) -> Vec<Vec<i64>> {
+        dims.iter()
+            .enumerate()
+            .map(|(k, &(lo, hi))| {
+                if descending.get(k).copied().unwrap_or(false) {
+                    (lo..=hi).rev().collect()
+                } else {
+                    (lo..=hi).collect()
+                }
+            })
+            .collect()
+    }
+
+    /// The element suffixes (`[i][j]`) of a fixed-size row in declared
+    /// order, the order in which §7.6 pairs it with another array.
+    pub(super) fn fixed_row_suffixes(dims: &[(i64, i64)], descending: &[bool]) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for list in Self::fixed_row_lists(dims, descending) {
+            out = out
+                .iter()
+                .flat_map(|p| list.iter().map(move |i| format!("{p}[{i}]")))
+                .collect();
+        }
+        out
+    }
+
+    /// The collection half of [`assign_unpacked_row`]: `idx` selects one
+    /// element of the queue, dynamic array or associative array `name`
+    /// whose elements are fixed-size arrays, and possibly a row inside it.
+    /// §7.10.1, §7.8.6, §7.4.6: a write with an unknown index or one past the
+    /// end of a queue or dynamic array writes nothing, except `q[$+1]`,
+    /// which appends to a queue.
+    fn assign_coll_fixed_row(
+        &mut self,
+        name: &str,
+        idx: &[&Expression],
+        rvalue: &Expression,
+        row_value: bool,
+    ) -> bool {
+        let Some((dims, descending)) = self.coll_fixed_row_dims(name) else {
+            return false;
+        };
+        let k = idx.len() - 1;
+        if k >= dims.len()
+            || idx
+                .iter()
+                .any(|ie| !Self::cond_expr_is_effect_free(ie, false))
+        {
+            return false;
+        }
+        let Some(dt) = self.module.var_decl_types.get(name).cloned() else {
+            return false;
+        };
+        let assoc = self.is_associative_array(name);
+        let size = if assoc { 0 } else { self.get_queue_size(name) };
+        let first = if assoc {
+            self.eval_expr(idx[0])
+        } else {
+            self.dollar_bound.push(size as i64 - 1);
+            let v = self.eval_expr(idx[0]);
+            self.dollar_bound.pop();
+            v
+        };
+        // §7.10.5: a bounded queue (`[$:N]`) that is full takes no append.
+        let append = !assoc
+            && matches!(self.declared_dim(name), Some(Dim::Queue))
+            && self
+                .module
+                .queue_max_sizes
+                .get(name)
+                .is_none_or(|&m| size < m as u64);
+        let mut base = match first.to_i64() {
+            _ if first.has_xz() => None,
+            _ if assoc => Some(format!("{}[{}]", name, self.assoc_key_str(name, &first))),
+            Some(i) if i >= 0 && ((i as u64) < size || (append && i as u64 == size)) => {
+                Some(format!("{}[{}]", name, i))
+            }
+            _ => None,
+        };
+        for (ie, &(lo, hi)) in idx[1..].iter().zip(&dims) {
+            let v = self.eval_expr(ie);
+            base = match (base, v.to_i64()) {
+                (Some(b), Some(i)) if !v.has_xz() && (lo..=hi).contains(&i) => {
+                    Some(format!("{}[{}]", b, i))
+                }
+                _ => None,
+            };
+        }
+        let Some(base) = base else {
+            // The write is ignored, but the right-hand side is still
+            // evaluated, so its calls run (§10.4.1). Only a row value is known
+            // to be one; any other right-hand side is left to the other paths.
+            if row_value {
+                self.eval_row_value_for_effects(rvalue);
+            }
+            return row_value;
+        };
+        let dt = self.leaf_elem_type(&dt);
+        if !self.assign_fixed_row(&base, &dims[k..], &descending[k..], &dt, rvalue) {
+            return false;
+        }
+        if assoc {
+            return true;
+        }
+        if first.to_i64() == Some(size as i64) {
+            self.set_queue_size(name, size + 1);
+        }
+        // Comb readers of `q[i]` depend on the collection's `.size` proxy.
+        self.touch_queue(name);
         true
+    }
+
+    /// Evaluate the items of the row value `e` (a pattern or a concatenation)
+    /// whose store is discarded, for their side effects only.
+    pub(super) fn eval_row_value_for_effects(&mut self, e: &Expression) {
+        match &self.unpacked_pattern(e).kind {
+            ExprKind::AssignmentPattern(items) => {
+                for item in items {
+                    let _ = self.eval_expr(item.expr());
+                }
+            }
+            ExprKind::Concatenation(parts) => {
+                let _ = self.unpacked_concat_operand_values(parts.iter().collect(), true, None);
+            }
+            _ => {}
+        }
+    }
+
+    /// §7.8.6: the value an element of a nonexistent row of an associative
+    /// array of fixed-size arrays reads (`row` is `aa[k]`): the element
+    /// type's default, x for a 4-state integral type, 0 for a 2-state one and
+    /// 0.0 for a real one. `None` when `row` is no such row.
+    pub(super) fn assoc_row_missing_value(&self, row: &str) -> Option<Value> {
+        let (coll, _) = row.strip_suffix(']')?.rsplit_once('[')?;
+        if !self.is_associative_array(coll) {
+            return None;
+        }
+        self.coll_fixed_row_dims(coll)?;
+        let leaf = self.leaf_elem_type(self.module.var_decl_types.get(coll)?);
+        if matches!(self.resolve_dt(&leaf), DataType::Real { .. }) {
+            return Some(Value::from_f64(0.0));
+        }
+        let w = super::elaborate::resolve_type_width(
+            &leaf,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        );
+        if w == 0 {
+            return None;
+        }
+        Some(
+            if super::elaborate::is_type_two_state_resolved(&leaf, &self.module.typedef_types) {
+                Value::zero(w)
+            } else {
+                Value::new(w)
+            },
+        )
+    }
+
+    /// §7.6, §10.9.1, §10.10: assign the row value `e` to the fixed-size
+    /// unpacked array stored under `base` (`m[1]`, `q[0]`, `aa[k]`), with
+    /// dimensions `dims` (`descending` gives each one's direction) and
+    /// elements of type `dt`. `e` is an assignment pattern, an unpacked
+    /// array concatenation (`concat_row_items`) or an array of the row's
+    /// shape, copied element by element in declared order. False, with
+    /// nothing written, for any other expression.
+    fn assign_fixed_row(
+        &mut self,
+        base: &str,
+        dims: &[(i64, i64)],
+        descending: &[bool],
+        dt: &DataType,
+        e: &Expression,
+    ) -> bool {
+        let e = self.unpacked_pattern(e);
+        match &e.kind {
+            ExprKind::AssignmentPattern(items) if !items.is_empty() => {
+                self.assign_pattern_array(base, dims, dt, items, descending);
+                true
+            }
+            ExprKind::Concatenation(parts) => match self.concat_row_items(parts, dims.len()) {
+                Some(items) => {
+                    self.assign_pattern_array(base, dims, dt, &items, descending);
+                    true
+                }
+                None => false,
+            },
+            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::MemberAccess { .. } => {
+                // §7.2: an unpacked-struct element is its member leaves; the
+                // struct copy paths own it.
+                if self.unpacked_struct_of(dt).is_some() {
+                    return false;
+                }
+                let Some((src, sfx, _)) = self.nd_array_operand(e) else {
+                    return false;
+                };
+                let dst = Self::fixed_row_suffixes(dims, descending);
+                if dst.len() != sfx.len()
+                    || format!("{src}{}", sfx[0]) == format!("{base}{}", dst[0])
+                {
+                    return false;
+                }
+                let vals: Vec<Value> = sfx
+                    .iter()
+                    .map(|s| {
+                        self.get_signal_value_by_name(&format!("{src}{s}"))
+                            .unwrap_or_else(|| Value::zero(32))
+                    })
+                    .collect();
+                for (d, v) in dst.iter().zip(vals) {
+                    self.write_pattern_leaf(&format!("{base}{d}"), v);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// §10.10: an unpacked array concatenation written to a fixed-size row,
+    /// as the items of the equivalent assignment pattern. Over a row of one
+    /// dimension each operand is evaluated now, once and left to right, and
+    /// one that is an unpacked array contributes each of its elements
+    /// (`unpacked_concat_operand_values`); each value is then assigned to its
+    /// element as a pattern item is. Over a row of more dimensions each
+    /// operand is one sub-row, taken only when every operand is a pattern.
+    fn concat_row_items(
+        &mut self,
+        parts: &[Expression],
+        rank: usize,
+    ) -> Option<Vec<AssignmentPatternItem>> {
+        if parts.is_empty() {
+            return None;
+        }
+        if rank > 1 {
+            let all_patterns = parts.iter().all(|p| {
+                matches!(
+                    self.unpacked_pattern(p).kind,
+                    ExprKind::AssignmentPattern(_)
+                )
+            });
+            if !all_patterns {
+                return None;
+            }
+            // §10.10, §11.4.2: every operand is read before any element of
+            // the row is written, so a row that reads the array it is
+            // written to (`m[0] = {'{m[0][1][0], m[0][1][1]}, '{m[0][0][0],
+            // m[0][0][1]}}`, a swap) takes the values from before the store.
+            let mut items = Vec::with_capacity(parts.len());
+            for p in parts {
+                let frozen = self.frozen_row_pattern(p, rank - 1);
+                items.push(AssignmentPatternItem::Ordered(frozen));
+            }
+            return Some(items);
+        }
+        let vals = self.unpacked_concat_operand_values(parts.iter().collect(), true, None);
+        Some(
+            vals.iter()
+                .map(|v| AssignmentPatternItem::Ordered(self.value_method_arg_expr(v)))
+                .collect(),
+        )
+    }
+
+    /// The sub-row pattern `e`, `depth` dimensions above its elements, with
+    /// each element item evaluated now into a literal (see
+    /// `concat_row_items`). An item that is not a pattern above the element
+    /// level (a row variable) is kept as written.
+    fn frozen_row_pattern(&mut self, e: &Expression, depth: usize) -> Expression {
+        let p = self.unpacked_pattern(e).clone();
+        if depth == 0 {
+            if matches!(p.kind, ExprKind::AssignmentPattern(_)) {
+                return p;
+            }
+            let v = self.eval_expr(&p);
+            return self.value_method_arg_expr(&v);
+        }
+        let ExprKind::AssignmentPattern(items) = &p.kind else {
+            return p;
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            out.push(match it {
+                AssignmentPatternItem::Ordered(x) => {
+                    AssignmentPatternItem::Ordered(self.frozen_row_pattern(x, depth - 1))
+                }
+                other => other.clone(),
+            });
+        }
+        Expression::new(ExprKind::AssignmentPattern(out), p.span)
     }
 
     /// `arr[i] = '{...}` / `assoc[key] = '{...}` where the element is an
@@ -4478,12 +6443,6 @@ impl Simulator {
         // A member with several dimensions takes one nested pattern level
         // per dimension (§10.10).
         if let Some(lists) = arr {
-            if !items
-                .iter()
-                .all(|i| matches!(i, AssignmentPatternItem::Ordered(_)))
-            {
-                return false;
-            }
             self.assign_pattern_items_over_dims(flat, &dt, &lists, items);
             return true;
         }
@@ -4637,7 +6596,7 @@ impl Simulator {
                 m.declarators
                     .iter()
                     .find(|md| md.name.name == *seg)
-                    .map(|md| (m.data_type.clone(), md.dimensions.clone()))
+                    .map(|md| (m.data_type.clone(), self.member_dims(&m.data_type, &md.dimensions)))
             })?;
             dt = mdt;
             arr = self
@@ -4777,6 +6736,34 @@ impl Simulator {
                 parts.push(self.render_p_dim_lists(&elem, &lists[1..], dt));
             }
         }
+        format!("'{{{}}}", parts.join(", "))
+    }
+
+    /// §21.2.1.7: the fixed-size array stored under `base` (an element of a
+    /// collection), as a nested list over the index lists `lists`; each
+    /// element prints by its type `dt`, or from its value when there is none.
+    fn render_p_fixed_row(
+        &mut self,
+        base: &str,
+        lists: &[Vec<i64>],
+        dt: Option<&DataType>,
+        is_str: bool,
+    ) -> String {
+        let Some((list, rest)) = lists.split_first() else {
+            return match dt {
+                Some(d) => self.render_p_typed(base, d),
+                None => {
+                    let v = self
+                        .get_signal_value_by_name(base)
+                        .unwrap_or_else(|| Value::zero(32));
+                    Self::render_p_value(&v, is_str)
+                }
+            };
+        };
+        let parts: Vec<String> = list
+            .iter()
+            .map(|i| self.render_p_fixed_row(&format!("{base}[{i}]"), rest, dt, is_str))
+            .collect();
         format!("'{{{}}}", parts.join(", "))
     }
 
@@ -4921,9 +6908,9 @@ impl Simulator {
     /// Declared (left, right) bounds of each unpacked dimension of the array
     /// stored at `name`: a module or local array's, or a class member's
     /// (`<handle>#prop`). A dynamic dimension may be listed or left out.
-    fn unpacked_decl_dims_of(&self, name: &str) -> Option<Vec<(i64, i64)>> {
+    pub(super) fn unpacked_decl_dims_of(&self, name: &str) -> Option<Vec<(i64, i64)>> {
         if let Some(d) = self.module.unpacked_decl_dims.get(name) {
-            return Some(d.clone());
+            return Some(d.to_vec());
         }
         let (h, prop) = name.split_once('#')?;
         let handle = h.parse::<usize>().ok()?;
@@ -5095,6 +7082,25 @@ impl Simulator {
         }
     }
 
+    /// §8.9: the element type of a static queue or dynamic array stored
+    /// under its bare name, as a statically unique static collection is (see
+    /// `spec_static_coll_key_in_class_with`). No variable declares it, so its
+    /// string elements printed as numbers.
+    fn bare_static_coll_elem_type(&self, name: &str) -> Option<DataType> {
+        if name.contains(['[', '.', ':', '#']) {
+            return None;
+        }
+        self.module.classes.values().find_map(|cd| {
+            (cd.static_properties.contains(name)
+                && cd
+                    .static_collections
+                    .iter()
+                    .any(|(n, is_assoc, _)| n == name && !*is_assoc))
+            .then(|| self.class_prop_elem_type(cd, name).cloned())
+            .flatten()
+        })
+    }
+
     pub(super) fn render_p_var(&mut self, name: &str) -> Option<String> {
         if let Some(s) = self.render_p_shaped(name) {
             return Some(s);
@@ -5135,7 +7141,9 @@ impl Simulator {
                     Some(dt.clone())
                 }
                 Some(_) => None,
-                None => self.p_elem_type(name),
+                None => self
+                    .p_elem_type(name)
+                    .or_else(|| self.bare_static_coll_elem_type(name)),
             };
             let parts: Vec<String> = match elem_dt {
                 Some(dt) => (0..sz)
@@ -5223,19 +7231,30 @@ impl Simulator {
             let keys = self.assoc_top_level_keys_shared(name);
             let string_keyed = self.is_string_keyed_array(name);
             let val_is_str = self.string_signals.contains(name);
+            // §21.2.1.7: an element that is a fixed-size array
+            // (`int aa[string][2]`) prints as a nested list in declared order.
+            let rows = self.coll_fixed_row_dims(name).map(|(dims, desc)| {
+                (
+                    Self::fixed_row_lists(&dims, &desc),
+                    dt.as_ref().map(|d| self.leaf_elem_type(d)),
+                )
+            });
             let parts: Vec<String> = keys
                 .iter()
                 .map(|k| {
                     let elem = format!("{}[{}]", name, k);
-                    let v = match &dt {
+                    let v = match (&dt, &rows) {
                         // §21.2.1.7: an element that is itself a queue,
                         // dynamic or associative array (`int aq[int][$]`,
                         // `int aa[int][int]`) prints as a nested list.
                         _ if self.p_elem_is_collection(&elem) => self
                             .render_p_var(&elem)
                             .unwrap_or_else(|| "'{}".to_string()),
-                        Some(d) => self.render_p_typed(&elem, d),
-                        None => {
+                        (_, Some((lists, leaf))) => {
+                            self.render_p_fixed_row(&elem, lists, leaf.as_deref(), val_is_str)
+                        }
+                        (Some(d), None) => self.render_p_typed(&elem, d),
+                        (None, None) => {
                             let ev = self
                                 .get_signal_value_by_name(&elem)
                                 .unwrap_or_else(|| Value::zero(32));

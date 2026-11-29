@@ -126,18 +126,21 @@ impl Simulator {
         // §8.7: every initializer runs once, in declaration order.
         // Splitting calls from plain expressions lets later calls capture
         // stale fields; replaying readers also repeats their side effects.
-        let mut inits: Vec<(String, &Expression)> = cdef
-            .property_inits
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        inits.sort_by_key(|(name, _)| {
-            cdef.property_order
-                .iter()
-                .position(|p| p == name)
-                .unwrap_or(usize::MAX)
-        });
-        for (pname, init) in inits {
+        let mut ordered: Vec<(String, &Expression)> =
+            Vec::with_capacity(cdef.property_inits.len());
+        for name in &cdef.property_order {
+            if let Some(expr) = cdef.property_inits.get(name) {
+                ordered.push((name.clone(), expr));
+            }
+        }
+        if ordered.len() < cdef.property_inits.len() {
+            for (name, expr) in &cdef.property_inits {
+                if !cdef.property_order.iter().any(|p| p == name) {
+                    ordered.push((name.clone(), expr));
+                }
+            }
+        }
+        for (pname, init) in ordered {
             // A STATIC member is shared across all instances (it lives in
             // `class_statics`, not per-instance), so it must NOT be
             // re-initialized / re-allocated per instance. Doing so gave each
@@ -218,7 +221,7 @@ impl Simulator {
                 let prop_tn = self.class_prop_type_name(handle, &slot).or_else(|| {
                     cdef.properties
                         .get(&pname)
-                        .and_then(|s| s.type_name.clone())
+                        .and_then(|s| s.type_name.as_deref().cloned())
                 });
                 if let Some(tn) = prop_tn {
                     // §8.25: a bound type can itself name a specialization.
@@ -343,8 +346,39 @@ impl Simulator {
                     }
                     continue;
                 }
-                self.populate_queue_from_init(&scoped_q, &init);
+                self.populate_queue_from_init(
+                    &scoped_q,
+                    &init,
+                    self.class_member_coll_type(&scoped_q).cloned(),
+                );
                 continue;
+            }
+            // §10.9.1: a pattern initializing a MULTIDIMENSIONAL fixed
+            // property (`int a2[2][2] = '{default: '{0: 1, default: 2}}`)
+            // spreads over every dimension into the element signals
+            // `<handle>#a2[i][j]`, as for a module array; evaluated as one
+            // value it wrote nothing those elements read. Elements that are
+            // unpacked structs keep the member-wise paths.
+            if cdef.array_nd_properties.contains_key(&pname)
+                && let ExprKind::AssignmentPattern(items) = &init.kind
+                && let Some(elem_dt) = self.class_prop_elem_type(cdef, &pname).cloned()
+                && !matches!(self.resolve_dt(&elem_dt), DataType::Struct(su) if Self::spreads_member_wise(&su))
+            {
+                let scoped = format!("{}#{}", handle, pname);
+                if let Some((dims, _)) = self.unpacked_decl_shape(&scoped) {
+                    let lists: Vec<Vec<i64>> = dims
+                        .iter()
+                        .map(|&(l, r)| {
+                            if l <= r {
+                                (l..=r).collect()
+                            } else {
+                                (r..=l).rev().collect()
+                            }
+                        })
+                        .collect();
+                    self.assign_pattern_items_over_dims(&scoped, &elem_dt, &lists, items);
+                    continue;
+                }
             }
             // Fixed-size UNPACKED array member initializer
             // (`int fa[4] = '{1,2,3,4}`): per-instance storage is the
@@ -376,32 +410,93 @@ impl Simulator {
                     if let Some(su) = self.class_prop_struct(handle, &pname) {
                         if Self::spreads_member_wise(&su) {
                             let base = prop_ident_expr(&pname);
-                            let elems = self.pattern_elems(items, &indices);
+                            let prop_dt = cdef.property_types.get(&pname).cloned();
+                            let outer_types: Vec<(DataType, Expression)> = items
+                                .iter()
+                                .filter_map(|it| {
+                                    self.array_pattern_type_key(it)
+                                        .map(|(dt, e)| (dt, e.clone()))
+                                })
+                                .collect();
+                            let items_no_default: Vec<AssignmentPatternItem> = items
+                                .iter()
+                                .filter(|it| !matches!(it, AssignmentPatternItem::Default(_)))
+                                .cloned()
+                                .collect();
+                            let explicit_elems: Vec<bool> = match prop_dt.as_ref() {
+                                Some(dt) => self.pattern_elems_for_type(&items_no_default, &indices, dt),
+                                None => self.pattern_elems(&items_no_default, &indices),
+                            }
+                            .into_iter()
+                            .map(|e| e.is_some())
+                            .collect();
+                            let elems = match prop_dt.as_ref() {
+                                Some(dt) => self.pattern_elems_for_type(items, &indices, dt),
+                                None => self.pattern_elems(items, &indices),
+                            };
                             let owned: Vec<(usize, Option<Expression>)> =
                                 elems.into_iter().map(|e| e.cloned()).enumerate().collect();
                             for (k, e) in owned {
-                                if let Some(e) = e {
-                                    let elem = Self::index_expr(&base, indices[k]);
-                                    self.assign_class_unpacked_elem(&elem, &e, &su);
-                                }
+                                let Some(e) = e.or_else(|| {
+                                    (!outer_types.is_empty()).then(|| {
+                                        Expression::new(
+                                            ExprKind::AssignmentPattern(Vec::new()),
+                                            init.span,
+                                        )
+                                    })
+                                }) else {
+                                    continue;
+                                };
+                                let elem = Self::index_expr(&base, indices[k]);
+                                let slot_outer: &[_] =
+                                    if explicit_elems.get(k).copied().unwrap_or(false) {
+                                        &[]
+                                    } else {
+                                        &outer_types
+                                    };
+                                self.assign_class_unpacked_elem_with_types(
+                                    &elem,
+                                    &e,
+                                    &su,
+                                    slot_outer,
+                                );
                             }
                             continue;
                         }
                     }
-                    let elems = self.pattern_elems(items, &indices);
+                    let prop_dt = cdef.property_types.get(&pname).cloned();
+                    let elem_dt = self.class_prop_elem_type(cdef, &pname).cloned();
+                    let is_str = self.is_string_collection(&scoped);
+                    let default_w = self.module.arrays.get(&scoped).map(|a| a.2).unwrap_or(0);
+                    let elems = match prop_dt.as_ref() {
+                        Some(dt) => self.pattern_elems_for_type(items, &indices, dt),
+                        None => self.pattern_elems(items, &indices),
+                    };
+                    let mut en = String::with_capacity(scoped.len() + 12);
+                    en.push_str(&scoped);
+                    en.push('[');
+                    let prefix_len = en.len();
                     for (k, e) in elems.into_iter().enumerate() {
                         if let Some(e) = e {
-                            let en = format!("{}[{}]", scoped, indices[k]);
-                            let mut v = self.eval_expr(e);
+                            en.truncate(prefix_len);
+                            Self::push_i64(&mut en, indices[k]);
+                            en.push(']');
+                            let w = self.widths.get(&en).copied().unwrap_or(default_w);
+                            let mut v = if is_str {
+                                self.eval_expr(e)
+                            } else if let Some(dt) = elem_dt.as_ref() {
+                                self.eval_pattern_leaf_value(dt, e, (w > 0).then_some(w))
+                            } else if w > 0 {
+                                let v = self.eval_expr_ctx(e, w);
+                                self.fit_pattern_item_value(v, w)
+                            } else {
+                                self.eval_expr(e)
+                            };
                             // Each element is assigned (§10.9.1): it
                             // takes the element's width — an unsized
                             // fill `'1` too (§5.7.1).
-                            if !v.is_real && !self.is_string_collection(&scoped) {
-                                if let Some(&w) = self.widths.get(&en) {
-                                    if w > 0 && w != v.width {
-                                        v = v.resize_for_assign(w);
-                                    }
-                                }
+                            if !v.is_real && !is_str && w > 0 && w != v.width {
+                                v = v.resize_for_assign(w);
                             }
                             self.set_signal_value_by_name(&en, v);
                         }
@@ -496,7 +591,7 @@ impl Simulator {
     }
 }
 
-fn prop_ident_expr(name: &str) -> Expression {
+pub(super) fn prop_ident_expr(name: &str) -> Expression {
     Expression::new(
         ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
             root: None,

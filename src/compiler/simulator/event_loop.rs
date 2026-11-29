@@ -159,6 +159,49 @@ impl Simulator {
         }
     }
 
+    /// §4.5, §9.7.4: after an edge pass, move the parked waiters whose
+    /// condition the woken processes made true to `ready_condition_waiters`,
+    /// so they resume in this Active region, before the NBAs commit. Only an
+    /// ungated waiter (a condition on design variables) is re-checked: a
+    /// gated one is promoted by the write that sets one of its names
+    /// (`check_condition_waiters_for_write`). A blocking write from compiled
+    /// process code to a design variable promotes no waiter, so before this
+    /// a `wait (go)` the edge-woken writer released stayed parked until the
+    /// end-of-tick drain, after the NBA region, and a process woken by one
+    /// of those NBAs ran first. Returns whether a waiter is ready.
+    pub(super) fn promote_true_ungated_waiters(&mut self) -> bool {
+        if self.condition_waiters.is_empty() {
+            return !self.ready_condition_waiters.is_empty();
+        }
+        // §10.3: a condition on a continuously assigned net reads it updated.
+        if self.dirty_any {
+            self.settle_combinatorial();
+        }
+        let mut i = 0;
+        while i < self.condition_waiters.len() {
+            let (pid, _) = self.condition_waiters[i];
+            if matches!(self.cond_waiter_gate.get(&pid), Some(Some(_))) {
+                i += 1;
+                continue;
+            }
+            let Some(cond) = self.cond_waiter_conditions.remove(&pid) else {
+                i += 1;
+                continue;
+            };
+            if self.eval_waiter_condition(pid, &cond) {
+                let (wpid, wcont) = self.condition_waiters.remove(i);
+                self.cond_waiter_gate.remove(&wpid);
+                self.cond_waiter_reads.remove(&wpid);
+                self.cond_read_union_dirty = true;
+                self.ready_condition_waiters.push((wpid, wcont));
+            } else {
+                self.cond_waiter_conditions.insert(pid, cond);
+                i += 1;
+            }
+        }
+        !self.ready_condition_waiters.is_empty()
+    }
+
     /// Settle after a procedural blocking write (outside edge blocks).
     ///
     /// §5.5 + §10.3 say the driven continuous assignments' re-evaluation is a
@@ -178,7 +221,7 @@ impl Simulator {
     /// `XEZIM_LAZY_PROC_SETTLE=1` opts into the LRM/reference ordering so a
     /// design that depends on it can be run (and diffed) without a rebuild.
     pub(super) fn settle_after_proc_write(&mut self) {
-        if self.in_edge_block {
+        if self.in_edge_block || self.in_pre_time0_init {
             return;
         }
         static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -273,6 +316,7 @@ impl Simulator {
     /// POST-NBA r (one cycle "early" vs the reference simulator; the exact
     /// checker/BFM divergence shape of the rptr race-through report).
     pub(super) fn drain_inactive_pre_nba(&mut self) {
+        self.drain_active_driver_updates();
         let mut fuel = 1000u32;
         // §9.2: a `#0` continuation's write happens AFTER this slot's edge
         // detection; without recording it for the rescan drain, the caller
@@ -298,12 +342,72 @@ impl Simulator {
             if self.dirty_any {
                 self.settle_combinatorial();
             }
+            self.drain_active_driver_updates();
         }
         self.in_edge_cont = __prev_edge_cont;
         // Re-detect the recorded positions NOW, against the still-pre-write
         // prev — before any snapshot can erase them. No-op when nothing was
         // recorded.
         self.drain_edge_exec_rescan();
+    }
+    /// §9.3.2, §4.4.2: run the processes queued for the current time slot
+    /// INLINE, before the caller commits the NBA region. A process an edge
+    /// resumed inline queues the children it forks here; they start in the
+    /// Active region, so a child that waits for an edge this slot's NBAs make
+    /// is already waiting when they commit.
+    pub(super) fn drain_active_pre_nba(&mut self) {
+        if !self.active_pre_nba_allowed() || self.event_queue.next_time() != Some(self.time) {
+            return;
+        }
+        // Their writes come after this slot's edge detection: record them for
+        // the rescan drain, as `drain_inactive_pre_nba` does.
+        let prev = self.in_edge_cont;
+        self.in_edge_cont = true;
+        while self.event_queue.next_time() == Some(self.time)
+            && !self.finished
+            && !self.zero_delay_defer_pending
+        {
+            let Some((pid, cont)) = self.event_queue.pop_front(self.time) else {
+                break;
+            };
+            self.run_scheduled_process(pid, &cont);
+            if !self.is_pid_suspended(pid) {
+                self.child_finished(pid);
+            }
+        }
+        if self.dirty_any {
+            self.settle_combinatorial();
+        }
+        self.in_edge_cont = prev;
+        self.drain_edge_exec_rescan();
+    }
+
+    /// Only the top-level scheduler runs Active work inline before the NBAs.
+    /// A nested scheduler (`run_nested_until`, under a process that waits on
+    /// its own stack) and a run with imported DPI tasks parked on their own
+    /// stacks leave it to their loops: running those processes here nested
+    /// them inside the waiting activation.
+    fn active_pre_nba_allowed(&self) -> bool {
+        self.stmts_depth == 0 && self.dpi_tasks.is_empty()
+    }
+
+    /// §4.5: the Active and Inactive regions alternate until both are empty,
+    /// and only then does the NBA region run. A `#0` continuation the
+    /// Inactive drain resumes may fork, which queues Active work again.
+    pub(super) fn drain_pre_nba_regions(&mut self) {
+        if !self.active_pre_nba_allowed() {
+            self.drain_inactive_pre_nba();
+            return;
+        }
+        let mut fuel = 1000u32;
+        loop {
+            self.drain_active_pre_nba();
+            self.drain_inactive_pre_nba();
+            fuel -= 1;
+            if fuel == 0 || self.finished || self.event_queue.next_time() != Some(self.time) {
+                break;
+            }
+        }
     }
 
     pub(super) fn drain_edge_cascade(&mut self, cascade_limit: u32) -> (u64, u64, u64, u64) {
@@ -335,7 +439,9 @@ impl Simulator {
             // Inactive region precedes the NBA region (§4.5): `#0`
             // continuations parked by this round's active-region work run
             // before its NBAs commit.
-            self.drain_inactive_pre_nba();
+            // So do the processes it queued for this time (fork children), and
+            // the Active work those `#0` continuations queue in turn.
+            self.drain_pre_nba_regions();
             // §9.7.4: `wait(expr)` is a same-delta, same-timestep handoff. A
             // waiter whose condition an ACTIVE-region continuation just made
             // true (an inline edge resume above — e.g. a grant handshake
@@ -349,7 +455,7 @@ impl Simulator {
             // apply_nba below — after the snapshot — so their edges stay
             // detectable; `in_edge_cont` records its blocking signal writes
             // for the §9.2 rescan drain.
-            if !self.ready_condition_waiters.is_empty() {
+            if self.promote_true_ungated_waiters() {
                 let __prev_edge_cont = self.in_edge_cont;
                 self.in_edge_cont = true;
                 self.drain_condition_waiters(true, false);
@@ -454,16 +560,61 @@ impl Simulator {
         // downstream cont-assigns (e.g. cr_iu_decd's ill_expt16 always block
         // → decd_ill_expt → decd_special_sel chain). Without this final
         // settle, those cont-assign dependents stay stale until the next
-        // clock tick — symptom: e902 part6 decoder outputs lag a reference simulator by
-        // one cycle on inst-class transitions. settle alone is sufficient
-        // (no further check_edges); the always-block sens lists read from
-        // signals already captured in the loop's last snapshot, so they
-        // wouldn't re-trigger anyway.
+        // clock tick — symptom: e902 part6 decoder outputs lag a reference
+        // simulator by one cycle on inst-class transitions.
+        //
+        // This settle is NOT always the last word, though: it can itself
+        // change an edge-sensitive signal — e.g. a chained
+        // `always @(n0.f or n0.v) m1=n0.f;` then `always @(n1.f or n1.v) m2=n1.f;`
+        // with n0/n1 continuous assigns, where n1.f settles from 1.25 to 2.75
+        // only in this final propagation and the downstream relay must
+        // re-evaluate (issue #1239). Re-enter the settle→detect→dispatch
+        // cycle below if this settle was non-trivial, so such a relay fires in
+        // the same delta — otherwise n2 would stay stale until the next tick.
+        // Capture the trigger BEFORE the settle: if the cascade exited
+        // (break 1) with an edge-block's blocking-write still unsettled,
+        // `dirty_any` is true here, and the settle below drains it — possibly
+        // changing an edge signal in the process.
+        let dirt_before_final = self.dirty_any;
         if self.dirty_any {
             let t0 = self.profile_timing.then(std::time::Instant::now);
             self.settle_combinatorial();
             if let Some(t) = t0 {
                 t_settle += t.elapsed().as_nanos() as u64;
+            }
+        }
+        // §9.2 tail (see the rationale above): no check_edges runs after the
+        // final settle, so an edge signal it moves would go undelivered until
+        // the next tick. Re-enter settle→detect→dispatch (bounded) so the
+        // downstream relay re-evaluates in this same delta.
+        //
+        // Mode-agnostic: in dirty-edge mode the continuous-assign write also
+        // lands in `changed_edge_pos`; in full-scan mode the re-check
+        // full-scans (already that mode's per-iteration cost).
+        if dirt_before_final {
+            // Re-enter settle→detect→dispatch while the final settle keeps
+            // moving an edge signal. Each round may fire a relay whose
+            // blocking write lands in the next settle, which in turn changes
+            // the NEXT relay's input — so continue until a round produces no
+            // new edge fires and leaves nothing new to settle. Bounded against
+            // a zero-delay livelock.
+            let mut tail_guard = 0u32;
+            loop {
+                let eb = self.prof_edges_fired;
+                self.check_edges();
+                if self.dirty_any {
+                    self.settle_combinatorial();
+                }
+                tail_guard += 1;
+                if tail_guard >= 64 || self.finished {
+                    break;
+                }
+                let progressed = self.prof_edges_fired != eb
+                    || self.dirty_any
+                    || !self.changed_edge_pos.is_empty();
+                if !progressed {
+                    break;
+                }
             }
         }
         (t_snap, t_nba, t_settle, t_edges)
@@ -714,6 +865,7 @@ impl Simulator {
         // drain (a stuck counter would hold every cont-assign propagation
         // forever).
         self.t0_starts_remaining = 0;
+        self.release_time0_held();
         // Close out the slot being abandoned before the clock jumps. Every
         // other time advance services the postponed region first; this
         // recovery path is the last one that did not, and skipping it would
@@ -940,7 +1092,7 @@ impl Simulator {
                 .instances
                 .iter()
                 .find(|inst| inst.path == scope)
-                .map(|inst| inst.def_name.clone()),
+                .map(|inst| inst.def_name.to_string()),
         }
     }
 
@@ -990,14 +1142,14 @@ impl Simulator {
         let texts = &self.module.source_texts;
         let i = match src_file
             .map(|s| s as usize)
-            .filter(|&s| texts.get(s).is_some_and(|t| span.start < t.len()))
+            .filter(|&s| texts.get(s).is_some_and(|t| (span.start as usize) < t.len()))
         {
             Some(i) => i,
             None => {
                 let mut fits = texts
                     .iter()
                     .enumerate()
-                    .filter(|(_, t)| span.start < t.len());
+                    .filter(|(_, t)| (span.start as usize) < t.len());
                 let (i, _) = fits.next()?;
                 if fits.next().is_some() {
                     return None;
@@ -1014,7 +1166,7 @@ impl Simulator {
         {
             return Some((loc.file, loc.line as usize));
         }
-        let line = 1 + texts[i].as_bytes()[..span.start]
+        let line = 1 + texts[i].as_bytes()[..span.start as usize]
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
@@ -1046,14 +1198,14 @@ impl Simulator {
         let texts = &self.module.source_texts;
         let i = match src_file
             .map(|s| s as usize)
-            .filter(|&s| texts.get(s).is_some_and(|t| span.start < t.len()))
+            .filter(|&s| texts.get(s).is_some_and(|t| (span.start as usize) < t.len()))
         {
             Some(i) => i,
             None => {
                 // Exact-fit fallback: unambiguous only.
                 let mut hit: Option<usize> = None;
                 for (i, t) in texts.iter().enumerate() {
-                    if span.start < t.len() {
+                    if (span.start as usize) < t.len() {
                         if hit.is_some() {
                             return None; // ambiguous across files
                         }
@@ -1074,7 +1226,7 @@ impl Simulator {
         {
             return Some(loc.short());
         }
-        let line = 1 + texts[i].as_bytes()[..span.start]
+        let line = 1 + texts[i].as_bytes()[..span.start as usize]
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
@@ -1118,13 +1270,13 @@ impl Simulator {
         let texts = &self.module.source_texts;
         let i = match src_file
             .map(|s| s as usize)
-            .filter(|&s| texts.get(s).is_some_and(|t| span.end <= t.len()))
+            .filter(|&s| texts.get(s).is_some_and(|t| span.end as usize <= t.len()))
         {
             Some(i) => i,
             None => {
                 let mut hit: Option<usize> = None;
                 for (i, t) in texts.iter().enumerate() {
-                    if span.end <= t.len() {
+                    if span.end as usize <= t.len() {
                         if hit.is_some() {
                             return None;
                         }
@@ -1134,7 +1286,7 @@ impl Simulator {
                 hit?
             }
         };
-        let raw = texts[i].get(span.start..span.end)?;
+        let raw = texts[i].get(span.start as usize..span.end as usize)?;
         let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if s.len() > 60 {
             s.truncate(57);
@@ -1202,6 +1354,20 @@ impl Simulator {
                 }
             }
             return Some("re-arming via #0 delay".to_string());
+        }
+        // A process FSM parks with an EMPTY continuation: its state is the
+        // frame's resume pc, so there is no AST above to classify. The
+        // instruction before that pc is the wait it suspended on; a delay
+        // wait that re-arms at this same timestamp was a zero delay (an
+        // edge wait is parked as an event waiter, classified below).
+        if let Some(f) = self.proc_fsm.get(&pid) {
+            let waited_on_delay = (f.pc as usize)
+                .checked_sub(1)
+                .and_then(|i| f.compiled.instructions.get(i))
+                .is_some_and(|i| matches!(i, super::bytecode::Insn::WaitDelayReg(_)));
+            if waited_on_delay {
+                return Some("re-arming via #0 delay".to_string());
+            }
         }
         // Blocked on @(...) — if it is also a top spinner, something keeps
         // re-triggering it at this timestamp.
@@ -1386,6 +1552,22 @@ impl Simulator {
         *passes = 0;
         true
     }
+    /// Whether an edge signal other than a clock generator's output was
+    /// written since the last edge scan: an `assign c2 = clk;` copy the settle
+    /// just moved, which the clocks-only pass would miss (§10.3). The dirty-edge
+    /// log records those writes. Without it (`XEZIM_DIRTY_EDGE=0`), any settle
+    /// counts.
+    fn non_clock_edge_changed(&self) -> bool {
+        if !self.dirty_edge && !self.dirty_edge_shadow {
+            return true;
+        }
+        self.changed_edge_pos.iter().any(|&p| {
+            self.is_edge_signal_non_clock
+                .get(self.edge_signal_ids[p])
+                .copied()
+                .unwrap_or(false)
+        })
+    }
 
     /// Resume level-sensitive `wait(expr)` waiters parked in
     /// `condition_waiters` whose condition has just become true. IEEE
@@ -1453,6 +1635,14 @@ impl Simulator {
                 break;
             }
             let prog_before = self.cond_progress;
+            // §10.3: an `assign` updates its target in the Active region when
+            // an operand changes, and a `wait` on that target wakes on the
+            // update. Settle before the recheck so `wait (c2)` under
+            // `assign c2 = clk;` reads `c2` after this slot's toggle; it read
+            // the old value, stayed parked, and resumed only after the NBAs.
+            if self.dirty_any {
+                self.settle_combinatorial();
+            }
             let ready = std::mem::take(&mut self.ready_condition_waiters);
             for (cpid, cont) in ready {
                 self.cond_waiter_gate.remove(&cpid);
@@ -1593,6 +1783,9 @@ impl Simulator {
         // cbReadWriteSynch, or one a later delta raises) samples pre-edge
         // values rather than values written earlier in the slot.
         self.refresh_sva_preponed();
+        if !self.sva_clock_watch.is_empty() {
+            self.refresh_sva_clock_slot();
+        }
         // §38.36 cbAfterDelay (cocotb's `Timer`) fires HERE: after this slot's
         // edge snapshot and before `check_edges`, so a clock the callback
         // drives registers as a real transition. Firing it before the snapshot
@@ -1698,6 +1891,7 @@ impl Simulator {
                 if self.t0_starts_remaining > 0 && !self.event_queue.last_pop_front {
                     self.t0_starts_remaining -= 1;
                     if self.t0_starts_remaining == 0 {
+                        self.release_time0_held();
                         self.drain_deferred_proc_settle();
                     }
                 }
@@ -1732,7 +1926,9 @@ impl Simulator {
             if self.time == 0
                 && (!self.edge_t0_pending.is_empty()
                     || !self.time0_port_edges.is_empty()
-                    || !self.time0_alias_edges.is_empty())
+                    || !self.time0_wide_port_edges.is_empty()
+                    || !self.time0_alias_edges.is_empty()
+                    || !self.time0_wide_alias_edges.is_empty())
             {
                 self.deliver_time0_port_edges();
                 if self.event_queue.next_time() == Some(self.time) {
@@ -1756,7 +1952,20 @@ impl Simulator {
             // slave's `wait(state!=BEGIN_RESP)` wakes on the clobbered value).
             // The end-of-tick fixpoint alone is too late: the `#0` resume has
             // already committed the overwrite by then.
+            self.drain_active_driver_updates();
+            // The drain settles the continuous assignments (`assign c2 = clk;`
+            // follows a clock there) and runs the waiters it releases. Both are
+            // changes to signals other than the toggled clocks, so the slot's
+            // edge pass must scan every edge signal: the clocks-only pass
+            // missed `@(posedge c2)`, which then ran in the cascade, after the
+            // NBAs its peers queued at the same edge had committed (§4.4.2.2,
+            // §4.5, §10.3). A drain with no waiter does neither, and a clock
+            // toggle alone keeps the clocks-only pass.
+            let (dirty, epoch) = (self.dirty_any, self.late_resume_epoch);
             self.drain_condition_waiters(true, false);
+            if (dirty && !self.dirty_any) || self.late_resume_epoch != epoch {
+                non_clock_change = true;
+            }
             if self.promote_inactive_to_active() && self.event_queue.next_time() == Some(self.time)
             {
                 // Cont-assign propagation and edge-sensitive blocks are
@@ -1787,6 +1996,11 @@ impl Simulator {
         // the end of the time-0 active region, once the initial blocks above
         // have run and suspended — so a same-time pre-delay read of the output
         // still observes X (matches a reference simulator).
+        // §9.2.2.2: with no start batch to close (no process at time 0)
+        // the held entries are released here.
+        if !self.comb_time0_held.is_empty() {
+            self.release_time0_held();
+        }
         if self.time == 0 && !self.comb_time0_deferred_done && !self.comb_time0_deferred.is_empty()
         {
             self.comb_time0_deferred_done = true;
@@ -1809,14 +2023,61 @@ impl Simulator {
         if self.time == 0
             && (!self.edge_t0_pending.is_empty()
                 || !self.time0_port_edges.is_empty()
-                || !self.time0_alias_edges.is_empty())
+                || !self.time0_wide_port_edges.is_empty()
+                || !self.time0_alias_edges.is_empty()
+                || !self.time0_wide_alias_edges.is_empty())
         {
             self.deliver_time0_port_edges();
         }
-
+        // §4.4.2, §4.5: the NBA region comes once the Active region is empty,
+        // and the processes an Active-region write's edge wakes (a clock
+        // generator's toggle) run in that region. A process that resumed
+        // from a delay at the edge's time and wrote with `<=` (a testbench's
+        // `#20 d <= 1;` landing on a clock edge) must not be seen by the
+        // edge's flops and waiters: detect this region's edges before the
+        // NBAs commit. With no NBA pending the order below is the same.
+        // Time 0 rescans every edge (`check_edges_pass`), so it keeps the
+        // order below.
+        if self.time > 0
+            && (!self.nba_fast.is_empty()
+                || !self.nba_queue.is_empty()
+                || !self.packed_nba.is_empty()
+                || !self.pending_nba_triggers.is_empty()
+                || !self.pending_nba_instance_triggers.is_empty()
+                || self.delayed_nba_due())
+        {
+            if self.dirty_any {
+                self.settle_combinatorial();
+                if self.non_clock_edge_changed() {
+                    non_clock_change = true;
+                }
+            }
+            if !non_clock_change && !self.toggled_clock_positions.is_empty() {
+                self.check_edges_clocks_only();
+            } else {
+                self.check_edges();
+            }
+            self.toggled_clock_positions.clear();
+            if self.finished {
+                return;
+            }
+            // §9.7.4: a `wait` the edge's processes made true resumes in this
+            // Active region too, before the NBAs commit (as in the cascade).
+            if self.promote_true_ungated_waiters() {
+                let prev = self.in_edge_cont;
+                self.in_edge_cont = true;
+                self.drain_condition_waiters(true, false);
+                self.in_edge_cont = prev;
+                if self.finished {
+                    return;
+                }
+            }
+        }
         let _t = profile_timing.then(std::time::Instant::now);
         // §4.5: inactive (`#0`) continuations run before this slot's NBAs.
-        self.drain_inactive_pre_nba();
+        // So do the fork children of a process an edge woke before the NBAs
+        // (the edge pass above), and the Active work `#0` continuations queue.
+        self.drain_pre_nba_regions();
         if self.finished {
             return;
         }
@@ -2269,6 +2530,11 @@ impl Simulator {
         // `schedule_front` fork children are exempted at pop time.
         if !self.checkpoint_restored {
             self.t0_starts_remaining = self.event_queue.slot_len(0);
+            // §9.2.2.2: with no process to start, the entries held for the
+            // start batch run now.
+            if self.t0_starts_remaining == 0 {
+                self.release_time0_held();
+            }
         }
         let mut sc_same_time_hops: u32 = 0;
         while !self.finished && iters < max_iters {
@@ -2609,7 +2875,7 @@ impl Simulator {
             } else {
                 None
             };
-            let next_time = [
+            let scheduled_time = [
                 next_eq_time,
                 next_clk_time,
                 next_delayed,
@@ -2618,8 +2884,8 @@ impl Simulator {
             ]
             .into_iter()
             .flatten()
-            .min()
-            .unwrap_or({
+            .min();
+            let next_time = scheduled_time.unwrap_or({
                 if has_waiters || has_reactive {
                     self.time
                 } else {
@@ -2641,6 +2907,12 @@ impl Simulator {
                     );
                     self.report_parked_waiters(8);
                 }
+                // The cap stops a run that still has later work: the run
+                // has reached the cap, whatever time its last event ran at,
+                // as `run <t>` does. A run with nothing left keeps its time.
+                if !self.finished && scheduled_time.is_some() && self.time < self.max_time {
+                    self.time = self.max_time;
+                }
                 break;
             }
             // #t0-comb-defer: leaving time 0 ends the start batch however
@@ -2654,7 +2926,21 @@ impl Simulator {
             // same-time work, so look again.
             if next_time > self.time && self.t0_starts_remaining > 0 {
                 self.t0_starts_remaining = 0;
+                self.release_time0_held();
                 self.drain_deferred_proc_settle();
+                continue;
+            }
+            // §4.5, §16.4.1: a report matures in the Observed region (or
+            // Postponed), which the slot reaches only once every region
+            // through Post-NBA is empty. A cbNBASynch or cbReadWriteSynch
+            // still due belongs before it: cocotb applies its queued writes
+            // there, and a block they re-run flushes the report it queued
+            // on the old values (an `always_comb`'s time-0 run on x inputs).
+            if next_time > self.time
+                && !self.deferred_asserts.is_empty()
+                && self.vpi_cb_mask != 0
+                && self.vpi_slot_post_nba()
+            {
                 continue;
             }
             // §16.4: the time slot is over — deferred assertion reports
@@ -3026,6 +3312,12 @@ impl Simulator {
             self.prof_clocks_only_detect,
             self.prof_nba_elided
         );
+        if self.profile_report {
+            eprintln!(
+                "[PROF] wide_partial_nba quiet={} cloned={}",
+                self.prof_wide_nba_quiet, self.prof_wide_nba_cloned
+            );
+        }
         if self.prof_par_ticks > 0 {
             chatter!(
                 "[PROF] parallel_dispatch ticks={} blocks={} (their insns are NOT counted in insns= below — isolated dispatch)",
@@ -3041,6 +3333,9 @@ impl Simulator {
         self.dump_cycle_census();
         self.dump_chain_census();
         self.dump_coact_census();
+        if self.mux_guard_on {
+            chatter!("[CTL-MUX] skipped evaluations={}", self.prof_mux_skipped);
+        }
         chatter!(
             "[PROF] edge_detect={:.1}ms edge_exec={:.1}ms edges_fired={} insns={} ns_per_insn={:.1} fallbacks={}",
             self.prof_edge_detect as f64 / 1e6,
@@ -3392,12 +3687,40 @@ impl Simulator {
                 "other",
             ];
             let mut hist = [0u64; 12];
+            let mut transfer_entries = 0usize;
+            let mut transfer_evals = 0u64;
+            let mut mux_entries = 0usize;
+            let mut mux_evals = 0u64;
             for (e, &c) in self.prof_entry_counts.iter().enumerate() {
                 if c != 0 {
+                    if self
+                        .ts_hdr
+                        .get(e)
+                        .is_some_and(|h| h.kind() == Self::TS_SLICE_TRANSFER)
+                    {
+                        transfer_entries += 1;
+                        transfer_evals += c;
+                    }
+                    if self
+                        .ts_hdr
+                        .get(e)
+                        .is_some_and(|h| h.kind() == Self::TS_MUX_STREAM)
+                    {
+                        mux_entries += 1;
+                        mux_evals += c;
+                    }
                     if let Some(ent) = self.comb_entries.get(e) {
                         hist[Self::entry_hist_kind(&ent.item)] += c;
                     }
                 }
+            }
+            if transfer_entries != 0 {
+                eprintln!(
+                    "[PROF] slice-transfer entries={transfer_entries} entry_evals={transfer_evals}"
+                );
+            }
+            if mux_entries != 0 {
+                eprintln!("[PROF] mux-stream entries={mux_entries} entry_evals={mux_evals}");
             }
             self.prof_entry_hist = hist;
             let tot: u64 = self.prof_entry_hist.iter().sum();
@@ -3739,13 +4062,9 @@ impl Simulator {
         // §16.12.2: strong properties still pending fail at the end of
         // simulation, before the summary counts them.
         self.sva_end_of_sim();
-        // Assertion + coverage summary (always when any data was recorded;
-        // dump the JSON database iff XEZIM_COV_DB=<path> is set, else default
-        // path xezim_cov.json when at least one stat exists). A run with code
-        // coverage writes it after the `final` blocks, which count too.
-        if self.code_cov.is_none() {
-            self.emit_coverage_summary();
-        }
+        // The assertion + coverage summary (and the JSON database) is written
+        // by `run` after the last slot's deferred reports mature and the
+        // `final` blocks run, which both count.
         if self.edge_block_stats_enabled {
             self.print_edge_block_stats();
         }

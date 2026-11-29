@@ -4,6 +4,10 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+// Synchronous fork sources belong to callable syntax, which is rebuilt
+// independently after a checkpoint. Keep their derived frame cache cold.
+pub(super) const SYNCHRONOUS_FORK_FRAME_KIND: u8 = 9;
+
 impl Simulator {
     /// §9.6.2: identity of a statement frame (its address).
     pub(super) fn frame_key(f: &Arc<[Statement]>) -> usize {
@@ -221,6 +225,47 @@ impl Simulator {
         let info = self.suspended_proc_info.remove(&pid)?;
         self.suspended_pids.remove(&pid);
         Some(info.continuation)
+    }
+
+    /// §9.6.2: a named fork belongs to a lexical declaration. Concurrent
+    /// activations of that declaration share a target, sibling instances do not.
+    pub(super) fn register_named_fork(&mut self, label: &str, children: &HashSet<usize>) {
+        let key = format!("{}.{label}", self.m_path());
+        let mut all = self.fork_block_children.remove(&key).unwrap_or_default();
+        all.retain(|pid| {
+            !self.killed_pids.contains(pid) && (!self.finished_pids.contains(pid)
+                || self.process_parents.values().any(|parent| parent == pid))
+        });
+        all.extend(children.iter().copied());
+        self.fork_block_children.insert(key, all);
+    }
+
+    pub(super) fn named_fork_target(
+        &self,
+        target: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> Option<String> {
+        let mut path = String::new();
+        for segment in &target.path {
+            if !path.is_empty() { path.push('.'); }
+            path.push_str(&segment.name.name);
+            for index in &segment.selects {
+                use std::fmt::Write;
+                write!(path, "[{}]", Self::try_const_u64(index)?).ok()?;
+            }
+        }
+        if let Some(path) = path.strip_prefix("$root.") {
+            return self.fork_block_children.contains_key(path).then(|| path.to_owned());
+        }
+        if self.fork_block_children.contains_key(&path) {
+            return Some(path);
+        }
+        let current = self.m_path();
+        let mut scope = if target.root.is_some() { self.module.name.as_str() } else { &current };
+        loop {
+            let key = format!("{scope}.{path}");
+            if self.fork_block_children.contains_key(&key) { return Some(key); }
+            scope = scope.rsplit_once('.')?.0;
+        }
     }
 
     /// IEEE 1800-2023 §9.6.2: `disable x` where `x` is a block (or task)
@@ -616,6 +661,7 @@ impl Simulator {
                                     )
                                         && super::bytecode::BytecodeCompiler::static_local_carries(
                                             &d.name.name,
+                                            Some(&*data_type),
                                             rest,
                                         )))
                         })
@@ -910,10 +956,19 @@ impl Simulator {
             }
         }
         for assign in &module.continuous_assigns {
-            let mut names = HashSet::default();
-            expr_names(&assign.lhs, &mut names);
-            expr_names(&assign.rhs, &mut names);
-            insert(&names.into_iter().collect::<Vec<_>>(), "");
+            match assign {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                    lhs, rhs, ..
+                } => {
+                    insert(&[lhs.to_string(), rhs.to_string()], "");
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    let mut names = HashSet::default();
+                    expr_names(&f.lhs, &mut names);
+                    expr_names(&f.rhs, &mut names);
+                    insert(&names.into_iter().collect::<Vec<_>>(), "");
+                }
+            }
         }
         for assign in &module.pending_cont_assign {
             let mut names = HashSet::default();
@@ -1067,6 +1122,77 @@ impl Simulator {
         }
     }
 
+    pub(super) fn materialize_fn_fields(
+        functions: &mut super::elaborate::FuncTable,
+        deferred: &mut HashMap<String, std::rc::Rc<super::elaborate::CallableRewriteCtx>>,
+        packages: &HashSet<String>,
+        key: &str,
+    ) -> bool {
+        let Some(ctx) = deferred.remove(key) else {
+            return false;
+        };
+        let Some(mut fd) = functions.get(key).cloned() else {
+            return false;
+        };
+        fd.items = crate::ast::cache::without_scope_caches(|| {
+            let mut items = ctx.materialize_body(&fd.ports, &fd.items);
+            if !packages.is_empty() {
+                let pkgs: std::collections::HashSet<String> = packages.iter().cloned().collect();
+                items = items
+                    .iter()
+                    .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
+                    .collect();
+            }
+            items.into()
+        });
+        functions.insert(key.to_string(), fd);
+        true
+    }
+
+    pub(super) fn materialize_task_fields(
+        tasks: &mut HashMap<String, TaskDeclaration>,
+        deferred: &mut HashMap<String, std::rc::Rc<super::elaborate::CallableRewriteCtx>>,
+        packages: &HashSet<String>,
+        key: &str,
+    ) -> bool {
+        let Some(ctx) = deferred.remove(key) else {
+            return false;
+        };
+        let Some(td) = tasks.get_mut(key) else {
+            return false;
+        };
+        td.items = crate::ast::cache::without_scope_caches(|| {
+            let mut items = ctx.materialize_body(&td.ports, &td.items);
+            if !packages.is_empty() {
+                let pkgs: std::collections::HashSet<String> = packages.iter().cloned().collect();
+                items = items
+                    .iter()
+                    .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
+                    .collect();
+            }
+            items.into()
+        });
+        true
+    }
+
+    pub(super) fn materialize_deferred_fn_in_place(module: &mut ElaboratedModule, key: &str) {
+        Self::materialize_fn_fields(
+            &mut module.functions,
+            &mut module.deferred_function_bodies,
+            &module.packages,
+            key,
+        );
+    }
+
+    pub(super) fn materialize_deferred_task_in_place(module: &mut ElaboratedModule, key: &str) {
+        Self::materialize_task_fields(
+            &mut module.tasks,
+            &mut module.deferred_task_bodies,
+            &module.packages,
+            key,
+        );
+    }
+
     /// §6.21 / §13.3 / §13.4: module subroutine statics have one
     /// declaration-owned store, shared by recursion and allocated before
     /// time zero. Allocate all cells first, then evaluate their initializers.
@@ -1107,6 +1233,29 @@ impl Simulator {
                 | StatementKind::Wait { stmt: body, .. } => selected(body, nba_names),
                 _ => false,
             }
+        }
+        fn needs_prepare(
+            items: &[Statement],
+            routine: &str,
+            automatic: bool,
+            addressed: &HashSet<String>,
+            selected_memo: &mut HashMap<usize, bool>,
+            ptr: usize,
+        ) -> bool {
+            if !addressed.is_empty()
+                && items.iter().any(|stmt| {
+                    Simulator::has_addressed_statics(stmt, routine, automatic, addressed)
+                })
+            {
+                return true;
+            }
+            *selected_memo.entry(ptr).or_insert_with(|| {
+                let mut nba_names = HashSet::default();
+                for stmt in items.iter() {
+                    Simulator::collect_nba_roots(stmt, &mut nba_names);
+                }
+                items.iter().any(|s| selected(s, &nba_names))
+            })
         }
         fn collect(
             s: &Statement,
@@ -1259,7 +1408,7 @@ impl Simulator {
                         name: routine.to_string(),
                         span,
                     }),
-                    stmts: std::mem::take(items).into_vec(),
+                    stmts: std::mem::take(items),
                 },
                 span,
             );
@@ -1295,7 +1444,10 @@ impl Simulator {
                     }
                 ) {
                     Expression::new(ExprKind::StringLiteral(String::new()), port.span)
-                } else if super::elaborate::is_type_real(&port.data_type) {
+                } else if super::elaborate::is_type_real_resolved(
+                    &port.data_type,
+                    &module.typedef_types,
+                ) {
                     Expression::new(
                         ExprKind::Number(crate::ast::expr::NumberLiteral::Real(0.0)),
                         port.span,
@@ -1336,6 +1488,7 @@ impl Simulator {
         let mut allocate = Vec::new();
         let mut initialize = Vec::new();
         let mut ordinal = 0usize;
+        let mut selected_memo: HashMap<usize, bool> = HashMap::default();
         let mut functions: Vec<_> = module.functions.keys().cloned().collect();
         functions.sort();
         let mut rewritten: HashMap<String, crate::ast::shared_vec::SharedVec<Statement>> =
@@ -1347,12 +1500,34 @@ impl Simulator {
             if !original.name.scopes.is_empty() {
                 continue;
             }
-            let mut fd = original.clone();
-            if let Some(items) = rewritten.get(&fd.name.name.name) {
+            if let Some(items) = rewritten.get(&original.name.name.name) {
+                let mut fd = original.clone();
                 fd.items = items.clone();
-            } else {
-                ordinal += 1;
-                if !prepare(
+                module.functions.insert(key, fd);
+                continue;
+            }
+            // `psub<ordinal>_` names the cells of every routine's statics:
+            // count each routine, prepared or not, so the names do not depend
+            // on which bodies are still deferred.
+            ordinal += 1;
+            let ptr = std::sync::Arc::as_ptr(original.items.as_arc()) as usize;
+            let automatic = original.lifetime == Some(crate::ast::types::Lifetime::Automatic);
+            if !needs_prepare(
+                &original.items,
+                &original.name.name.name,
+                automatic,
+                addressed,
+                &mut selected_memo,
+                ptr,
+            ) {
+                continue;
+            }
+            Self::materialize_deferred_fn_in_place(module, &key);
+            let Some(mut fd) = module.functions.get(&key).cloned() else {
+                continue;
+            };
+            let changed = crate::ast::cache::without_scope_caches(|| {
+                prepare(
                     module,
                     &mut fd.items,
                     &fd.ports,
@@ -1362,24 +1537,44 @@ impl Simulator {
                     &mut initialize,
                     &mut names,
                     addressed,
-                    fd.lifetime == Some(crate::ast::types::Lifetime::Automatic),
-                ) {
-                    continue;
-                }
-                routines.insert(fd.name.name.name.clone());
-                rewritten.insert(fd.name.name.name.clone(), fd.items.clone());
+                    automatic,
+                )
+            });
+            if !changed {
+                continue;
             }
+            routines.insert(fd.name.name.name.clone());
+            rewritten.insert(fd.name.name.name.clone(), fd.items.clone());
             module.functions.insert(key, fd);
         }
         let mut tasks: Vec<_> = module.tasks.keys().cloned().collect();
         tasks.sort();
         for key in tasks {
+            let Some(original) = module.tasks.get(&key) else {
+                continue;
+            };
+            if !original.name.scopes.is_empty() {
+                continue;
+            }
+            ordinal += 1;
+            let ptr = std::sync::Arc::as_ptr(original.items.as_arc()) as usize;
+            let automatic = original.lifetime == Some(crate::ast::types::Lifetime::Automatic);
+            if !needs_prepare(
+                &original.items,
+                &original.name.name.name,
+                automatic,
+                addressed,
+                &mut selected_memo,
+                ptr,
+            ) {
+                continue;
+            }
+            Self::materialize_deferred_task_in_place(module, &key);
             let Some(mut td) = module.tasks.remove(&key) else {
                 continue;
             };
-            if td.name.scopes.is_empty() {
-                ordinal += 1;
-                if prepare(
+            let changed = crate::ast::cache::without_scope_caches(|| {
+                prepare(
                     module,
                     &mut td.items,
                     &td.ports,
@@ -1389,17 +1584,18 @@ impl Simulator {
                     &mut initialize,
                     &mut names,
                     addressed,
-                    td.lifetime == Some(crate::ast::types::Lifetime::Automatic),
-                ) {
-                    routines.insert(td.name.name.name.clone());
-                }
+                    automatic,
+                )
+            });
+            if changed {
+                routines.insert(td.name.name.name.clone());
             }
             module.tasks.insert(key, td);
         }
         if !allocate.is_empty() {
             let block = |stmts: Vec<Statement>| super::elaborate::InitialBlock {
                 stmt: Statement::new(
-                    StatementKind::SeqBlock { name: None, stmts },
+                    StatementKind::SeqBlock { name: None, stmts: stmts.into() },
                     crate::ast::Span::dummy(),
                 ),
                 scope: String::new(),
@@ -1610,7 +1806,7 @@ impl Simulator {
                 stmt: Statement::new(
                     StatementKind::SeqBlock {
                         name: None,
-                        stmts: decls,
+                        stmts: decls.into(),
                     },
                     span,
                 ),
@@ -1810,7 +2006,7 @@ impl Simulator {
     pub(super) fn spliced_body(body: &Statement) -> Vec<Statement> {
         match &body.kind {
             StatementKind::SeqBlock { stmts, name: None } if !Self::stmts_declare_vars(stmts) => {
-                stmts.clone()
+                stmts.to_vec()
             }
             _ => vec![body.clone()],
         }
@@ -1877,7 +2073,8 @@ impl Simulator {
                             sv.static_hidden
                                 .get_or_insert_with(|| (depth, Vec::new()))
                                 .1
-                                .push(hidden);
+                                // Kept with its position, where `unhide_statics` puts it back.
+                                .push((i, hidden));
                         }
                     }
                 }
@@ -1911,27 +2108,20 @@ impl Simulator {
             for d in declarators {
                 let nm = d.name.name.as_str();
                 sv.declared_names.push(nm.to_string());
-                if d.dimensions.is_empty() && self.is_virtual_iface_type(data_type) {
+                // §13.5 / §25.9: a variable of any type hides a key left under
+                // its name by an enclosing or a caller's binding too.
+                let alias_hit = self
+                    .local_iface_aliases
+                    .last_mut()
+                    .and_then(Option::as_deref_mut)
+                    .and_then(|f| f.bindings.remove(nm));
+                if alias_hit.is_some()
+                    || (d.dimensions.is_empty() && self.is_virtual_iface_type(data_type))
+                {
                     // §6.21 / §25.9: hiding a variable also hides its binding.
                     // Values alone cannot restore the enclosing vif after a
                     // nested block has rebound or cleared the same bare name.
-                    if let Some(aliases) = self.local_iface_aliases.last_mut() {
-                        sv.vif_aliases.push((nm.to_string(), aliases.remove(nm)));
-                    }
-                    let mut keys = vec![format!("__vif_local__{nm}")];
-                    if let Some(th) = self
-                        .this_stack
-                        .last()
-                        .copied()
-                        .flatten()
-                        .filter(|&h| h != 0)
-                    {
-                        keys.push(format!("__vif_local__{th}#{nm}"));
-                    }
-                    for key in keys {
-                        let saved = self.signals.remove(&key);
-                        sv.vif_slots.push((key, saved));
-                    }
+                    sv.vif_aliases.push((nm.to_string(), alias_hit));
                 }
                 let type_changes = match self.module.var_decl_types.get(nm) {
                     Some(old) => !Self::dt_trivially_equal(old, data_type),
@@ -2009,13 +2199,8 @@ impl Simulator {
             }
         }
         // The statics the block's variables hid are visible again.
-        if let Some((depth, hidden)) = sv.static_hidden.take()
-            && self.static_local_syncs.len() == depth
-            && let Some((_, syncs)) = self.static_local_syncs.last_mut()
-        {
-            syncs.extend(hidden);
-        }
-        let forked = self.next_pid != sv.pid_mark;
+        // Each goes back at its position, which `static_mark` relies on.
+        self.unhide_statics(sv.static_hidden.take());
         for s in stmts {
             let (data_type, declarators) = match &s.kind {
                 StatementKind::VarDecl {
@@ -2051,9 +2236,7 @@ impl Simulator {
                         .map(|pos| ld.remove(pos))
                 });
                 if let Some((_, key)) = gone {
-                    if !forked {
-                        self.cleanup_dyn_storage(&key);
-                    }
+                    self.cleanup_dyn_storage(&key);
                 }
             }
         }
@@ -2067,25 +2250,21 @@ impl Simulator {
                 ld.extend(sv.dyn_shadowed);
             }
         }
-        if let Some(aliases) = self.local_iface_aliases.last_mut() {
-            for (name, previous) in sv.vif_aliases {
-                match previous {
-                    Some(bound) => {
-                        aliases.insert(name, bound);
-                    }
-                    None => {
-                        aliases.remove(&name);
-                    }
-                }
-            }
-        }
-        for (key, previous) in sv.vif_slots {
+        for (name, previous) in sv.vif_aliases {
             match previous {
-                Some(value) => {
-                    self.signals.insert(key, value);
+                Some(bound) => {
+                    if let Some(aliases) = self.local_vif_frame_mut() {
+                        aliases.bindings.insert(name, bound);
+                    }
                 }
                 None => {
-                    self.signals.remove(&key);
+                    if let Some(aliases) = self
+                        .local_iface_aliases
+                        .last_mut()
+                        .and_then(Option::as_deref_mut)
+                    {
+                        aliases.bindings.remove(&name);
+                    }
                 }
             }
         }
@@ -2104,6 +2283,49 @@ impl Simulator {
             self.pop_loop_frame();
         }
         self.restore_loop_vars(&sv.loop_vars);
+    }
+    /// §6.21, §12.7.1: a variable a for-init declares is automatic and local
+    /// to the loop, so it hides the subroutine's same-named `static` local:
+    /// its reads and writes must not reach the static's shared cell. Takes
+    /// the static's `static_local_syncs` entry out until the loop ends, as a
+    /// block declaration does (`BlockScopeSave::static_hidden`). Called as
+    /// each variable is declared, so a later initializer
+    /// (`for (integer j = 0, k = j; ...)`) reads the loop's variable.
+    pub(super) fn hide_loop_static(
+        &mut self,
+        nm: &str,
+        hidden: &mut Option<(usize, Vec<(usize, (String, String))>)>,
+    ) {
+        if !self.static_local_names.contains(nm) {
+            return;
+        }
+        let depth = self.static_local_syncs.len();
+        if let Some((_, syncs)) = self.static_local_syncs.last_mut()
+            && let Some(i) = syncs.iter().position(|(n, _)| n == nm)
+        {
+            let entry = syncs.remove(i);
+            hidden
+                .get_or_insert_with(|| (depth, Vec::new()))
+                .1
+                .push((i, entry));
+        }
+    }
+
+    /// The statics a block or a loop hid are visible again, each back at the
+    /// position it was taken from: `BlockScopeSave::static_mark` tells an
+    /// enclosing block's own statics by position.
+    pub(super) fn unhide_statics(
+        &mut self,
+        hidden: Option<(usize, Vec<(usize, (String, String))>)>,
+    ) {
+        if let Some((depth, hidden)) = hidden
+            && self.static_local_syncs.len() == depth
+            && let Some((_, syncs)) = self.static_local_syncs.last_mut()
+        {
+            for (i, entry) in hidden.into_iter().rev() {
+                syncs.insert(i.min(syncs.len()), entry);
+            }
+        }
     }
 
     /// §6.21 for a synchronous loop: open the body block's scope once for
@@ -2800,16 +3022,30 @@ impl Simulator {
         f
     }
 
-    pub(super) fn fork_child_frame(&mut self, s: &Statement) -> Arc<[Statement]> {
-        let key = (s as *const Statement as usize, 5u8);
+    pub(super) fn fork_child_frame(
+        &mut self,
+        s: &Statement,
+        source: &crate::ast::shared_vec::SharedVec<Statement>,
+    ) -> Arc<[Statement]> {
+        debug_assert!(source.iter().any(|node| std::ptr::eq(node, s)));
+        let key = (s as *const Statement as usize, SYNCHRONOUS_FORK_FRAME_KIND);
         if let Some((_, f)) = self.blocking_cont_cache.get(&key)
             && f.first().is_some_and(|st| st.span == s.span)
         {
             return f.clone();
         }
         let f: Arc<[Statement]> = Arc::from(std::slice::from_ref(s));
-        self.blocking_cont_cache
-            .insert(key, (Arc::clone(&f), f.clone()));
+        // §9.3.2: the key addresses the original child, not its frame copy.
+        // Retain its exact backing allocation, including in explicit clone
+        // modes; this owner is a lifetime anchor and is never executed.
+        let owner = Arc::from(vec![Statement::new(
+            StatementKind::SeqBlock {
+                name: None,
+                stmts: Arc::clone(source.as_arc()).into(),
+            },
+            s.span,
+        )]);
+        self.blocking_cont_cache.insert(key, (owner, f.clone()));
         f
     }
 
@@ -2829,9 +3065,9 @@ impl Simulator {
             } => contains(then_stmt) || else_stmt.as_deref().is_some_and(contains),
             Case { items, .. } => items.iter().any(|item| contains(&item.stmt)),
             RandCase { items } => items.iter().any(|(_, stmt)| contains(stmt)),
+            ForeachTail(ft) => contains(&ft.body),
             For { body, .. }
             | Foreach { body, .. }
-            | ForeachTail { body, .. }
             | While { body, .. }
             | DoWhile { body, .. }
             | Repeat { body, .. }
@@ -2897,7 +3133,7 @@ impl Simulator {
         if !needs_frame {
             return None;
         }
-        let key = (declaration, call_span.start, call_span.end);
+        let key = (declaration, call_span.start as usize, call_span.end as usize);
         if let Some((_, frame)) = self.task_frame_cache.get(&key) {
             if let Some(frame) = frame {
                 return Some(frame.clone());
@@ -2907,7 +3143,9 @@ impl Simulator {
             return None;
         }
         let mut cont: Vec<Statement> = Vec::with_capacity(td.items.len() + 1);
-        cont.extend_from_slice(&td.items);
+        // §13.3/§23.6: continuation caches key nested statement addresses.
+        // Own this site's tree and contextual caches before executing it.
+        crate::ast::cache::with_fresh_scope_caches(|| cont.extend_from_slice(&td.items));
         cont.push(Statement::new(StatementKind::ScopePop, call_span));
         let frame: Arc<[Statement]> = Arc::from(cont);
         self.task_frame_cache
@@ -2923,7 +3161,11 @@ impl Simulator {
         tm: &Arc<crate::ast::decl::ClassMethod>,
         call_span: crate::ast::Span,
     ) -> Arc<[Statement]> {
-        let key = (Arc::as_ptr(tm) as usize, call_span.start, call_span.end);
+        let key = (
+            Arc::as_ptr(tm) as usize,
+            call_span.start as usize,
+            call_span.end as usize,
+        );
         if let Some((_, f)) = self.class_task_frame_cache.get(&key) {
             return f.clone();
         }
@@ -2931,7 +3173,8 @@ impl Simulator {
             unreachable!("class_task_body_frame takes tasks only")
         };
         let mut cont: Vec<Statement> = Vec::with_capacity(td.items.len() + 1);
-        cont.extend_from_slice(&td.items);
+        // Each method call site owns its nested continuation/cache identity.
+        crate::ast::cache::with_fresh_scope_caches(|| cont.extend_from_slice(&td.items));
         cont.push(Statement::new(StatementKind::ScopePop, call_span));
         let f: Arc<[Statement]> = Arc::from(cont);
         self.class_task_frame_cache
@@ -2948,7 +3191,7 @@ impl Simulator {
         kind: u8,
         first: &Statement,
     ) -> Arc<[Statement]> {
-        let key = (pid, body.span.start, body.span.end, i, kind);
+        let key = (pid, body.span.start as usize, body.span.end as usize, i, kind);
         if let Some(cont) = self.forever_cont_cache.get(&key) {
             return cont.clone();
         }
@@ -3041,6 +3284,7 @@ impl Simulator {
                             return;
                         }
                         let cont = self.forever_cont(pid, body, body_stmts, i, 0, tbody);
+                        self.delay_pids.insert(pid, delay > 0);
                         if delay == 0 {
                             // `forever begin ... #0 ... end` — same §4.4.2.3
                             // Inactive-region parking as the run_process_stmts
@@ -3063,6 +3307,9 @@ impl Simulator {
                         let cached = self.forever_sens_cache.get(&key).cloned();
                         let (resolved, is_clk_ev) = match cached {
                             Some(c) => c,
+                            None if self.event_needs_indexed_class_waiter(event) => {
+                                (Vec::new(), false)
+                            }
                             None => {
                                 let sens = if is_star {
                                     self.star_sens_from_body(tbody)
@@ -3558,14 +3805,26 @@ impl Simulator {
                 span,
             )
         };
+        let xz_lit = |span| {
+            Expression::new(
+                ExprKind::Number(NumberLiteral::Integer {
+                    size: Some(1),
+                    signed: false,
+                    base: NumberBase::Binary,
+                    value: "x".to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(Some((0u64, 1u64, 1u32))),
+                }),
+                span,
+            )
+        };
         // A STRING key (`aa["name"] <= v`, or a string variable) must not be
         // folded into a decimal literal — the associative key would change.
         // Same for wide (>64-bit) keys, which are string-keyed in disguise
         // (`pool#(string,…)`). Those indices keep their expression; §10.4.2
         // staleness only bites loop/temp variables, which are integral.
-        let freezable = |sim: &mut Self, idx: &Expression| -> Option<i64> {
+        let freezable = |sim: &mut Self, idx: &Expression| -> Option<Expression> {
             match &idx.kind {
-                ExprKind::StringLiteral(_) => return None,
+                ExprKind::StringLiteral(_) | ExprKind::Dollar => return None,
                 ExprKind::Ident(h) => {
                     let n = sim.resolve_hier_name(h);
                     if sim.string_signals.contains(&*n) {
@@ -3578,14 +3837,14 @@ impl Simulator {
             if v.is_real || v.width > 64 {
                 return None;
             }
-            // An x/z bound must NOT freeze into a literal: `to_i64` masks the
-            // unknown bits away, so `i = 'hx; x[i +: 2] <= 2'b11` froze to
-            // `x[0 +: 2]` and wrote the low bits. Leaving the expression alone
-            // lets the apply-time path see the x and discard the write (§11.5.1).
+            // §10.4.2 + §11.5.1: an x/z bound evaluated in the NBA schedule
+            // phase must freeze as x rather than keeping the mutable variable,
+            // so overwriting the index variable afterward cannot retarget the
+            // write during NBA apply.
             if v.has_xz() {
-                return None;
+                return Some(xz_lit(idx.span));
             }
-            v.to_i64()
+            v.to_i64().map(|n| lit(n, idx.span))
         };
         match &e.kind {
             ExprKind::Index { expr, index } => {
@@ -3600,23 +3859,18 @@ impl Simulator {
                 if let Some(b) = qbound {
                     self.dollar_bound.push(b);
                 }
-                let frozen_idx = freezable(self, index);
+                let frozen_idx = if Self::expr_contains_dollar(index) && qbound.is_none() {
+                    None
+                } else {
+                    freezable(self, index)
+                };
                 if qbound.is_some() {
                     self.dollar_bound.pop();
                 }
-                let Some(iv) = frozen_idx else {
-                    return Expression::new(
-                        ExprKind::Index {
-                            expr: Box::new(base),
-                            index: index.clone(),
-                        },
-                        e.span,
-                    );
-                };
                 Expression::new(
                     ExprKind::Index {
                         expr: Box::new(base),
-                        index: Box::new(lit(iv, index.span)),
+                        index: Box::new(frozen_idx.unwrap_or_else(|| index.as_ref().clone())),
                     },
                     e.span,
                 )
@@ -3628,23 +3882,22 @@ impl Simulator {
                 right,
             } => {
                 let base = self.freeze_lvalue_indices(expr);
-                let (Some(lv), Some(rv)) = (freezable(self, left), freezable(self, right)) else {
-                    return Expression::new(
-                        ExprKind::RangeSelect {
-                            expr: Box::new(base),
-                            kind: *kind,
-                            left: left.clone(),
-                            right: right.clone(),
-                        },
-                        e.span,
-                    );
+                let frozen_left = if Self::expr_contains_dollar(left) {
+                    None
+                } else {
+                    freezable(self, left)
+                };
+                let frozen_right = if Self::expr_contains_dollar(right) {
+                    None
+                } else {
+                    freezable(self, right)
                 };
                 Expression::new(
                     ExprKind::RangeSelect {
                         expr: Box::new(base),
                         kind: *kind,
-                        left: Box::new(lit(lv, left.span)),
-                        right: Box::new(lit(rv, right.span)),
+                        left: Box::new(frozen_left.unwrap_or_else(|| left.as_ref().clone())),
+                        right: Box::new(frozen_right.unwrap_or_else(|| right.as_ref().clone())),
                     },
                     e.span,
                 )
@@ -3711,11 +3964,16 @@ impl Simulator {
             _ => return None,
         };
         if let Some(bound) = self
-            .local_iface_aliases
-            .last()
-            .and_then(|frame| frame.get(prop))
+            .local_vif_frame()
+            .and_then(|frame| frame.bindings.get(prop))
         {
+            if bound.is_empty() {
+                return None;
+            }
             return Some(format!("{}.{}", bound, member.name));
+        }
+        if self.local_stack.last().is_some_and(|l| l.contains_key(prop)) {
+            return None;
         }
         let this_h = self.this_stack.last().copied().flatten()?;
         let cls_name = self
@@ -3880,8 +4138,14 @@ impl Simulator {
                             self.dollar_bound.pop();
                         }
                         let idx = idx?;
-                        // Use a small buffer to avoid allocation for common array names
-                        let elem = format!("{}[{}]", name, idx);
+                        // Reuse the name buffer across indexed writes and keep
+                        // the same lookup for aliases and virtual element names.
+                        let mut elem = self.hint_key_scratch.borrow_mut();
+                        elem.clear();
+                        elem.push_str(&name);
+                        elem.push('[');
+                        Self::push_i64(&mut elem, idx);
+                        elem.push(']');
                         return self.signal_name_to_id.get(elem.as_str()).copied();
                     }
                 }
@@ -3917,14 +4181,20 @@ impl Simulator {
                 };
                 if let Some(prop) = vif_prop_name {
                     {
-                        // Check `local_iface_aliases` first (task formal arg vif).
-                        if let Some(frame) = self.local_iface_aliases.last() {
-                            if let Some(bound) = frame.get(prop).cloned() {
-                                let target = format!("{}.{}", bound, member.name);
-                                if let Some(&id) = self.signal_name_to_id.get(target.as_str()) {
-                                    return Some(id);
-                                }
+                        // Check `local_vif_frame` first (formal/local vif shadows `this`).
+                        if let Some(bound) = self
+                            .local_vif_frame()
+                            .and_then(|frame| frame.bindings.get(prop))
+                            .cloned()
+                        {
+                            if bound.is_empty() {
+                                return None;
                             }
+                            let target = format!("{}.{}", bound, member.name);
+                            return self.signal_name_to_id.get(target.as_str()).copied();
+                        }
+                        if self.local_stack.last().is_some_and(|l| l.contains_key(prop)) {
+                            return None;
                         }
                         // Check `virtual_iface_bindings` via `this_stack`.
                         if let Some(Some(this_h)) = self.this_stack.last().copied() {
@@ -4353,12 +4623,7 @@ impl Simulator {
     /// (a nested member is a flattened key of its own, so the split points
     /// are tried from the longest base down).
     fn packed_nba_flat_slice(&self, flat: &str) -> Option<(String, u32, u32)> {
-        for (i, _) in flat
-            .match_indices('.')
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
+        for (i, _) in flat.rmatch_indices('.') {
             let (b, prefix) = (&flat[..i], &flat[i + 1..]);
             let Some(layout) = self.module.packed_struct_fields.get(b) else {
                 continue;
@@ -4374,10 +4639,14 @@ impl Simulator {
     /// a task formal (`local_iface_aliases`) or a class property of the
     /// running method's `this` (`virtual_iface_bindings`).
     fn nba_vif_bound_instance(&self, head: &str) -> Option<String> {
-        if let Some(frame) = self.local_iface_aliases.last() {
-            if let Some(bound) = frame.get(head) {
-                return Some(bound.clone());
-            }
+        if let Some(bound) = self
+            .local_vif_frame()
+            .and_then(|frame| frame.bindings.get(head))
+        {
+            return (!bound.is_empty()).then(|| bound.clone());
+        }
+        if self.local_stack.last().is_some_and(|l| l.contains_key(head)) {
+            return None;
         }
         if let Some(Some(this_h)) = self.this_stack.last().copied() {
             let cls_name = self
@@ -4457,20 +4726,19 @@ impl Simulator {
         // §4.9.4: commit matured future-time NBAs first — they were scheduled
         // in an earlier slot, so they precede this slot's freshly queued NBAs.
         if !self.delayed_nba.is_empty() {
-            let mut i = 0;
-            while i < self.delayed_nba.len() {
-                if self.delayed_nba[i].0 <= self.time {
-                    let (_, id, mut val) = self.delayed_nba.swap_remove(i);
-                    val.is_signed = self.signal_signed[id];
-                    if self.signal_table[id] != val {
-                        write_sig!(self, id, val);
-                        self.mark_dirty_id(id);
-                        self.table_modified = true;
-                    }
-                } else {
-                    i += 1;
+            // §4.6: nonblocking writes from one process take effect in execution
+            // order. Keep that order for both the due writes and the future ones.
+            let mut pending = std::mem::take(&mut self.delayed_nba);
+            let now = self.time;
+            for (_, id, mut val) in pending.extract_if(.., |(due, _, _)| *due <= now) {
+                val.is_signed = self.signal_signed[id];
+                if self.signal_table[id] != val {
+                    write_sig!(self, id, val);
+                    self.mark_dirty_id(id);
+                    self.table_modified = true;
                 }
             }
+            self.delayed_nba = pending;
         }
         // JIT Stage 4 Path C1: drain any JIT-emitted inline NBA writes
         // into nba_fast BEFORE clearing the per-window index, so
@@ -4605,7 +4873,9 @@ impl Simulator {
     pub(super) fn fit_value_to_signal(&self, id: usize, val: &Value) -> Value {
         let width = self.signal_widths[id];
         if self.signal_real[id] {
-            let mut r = if val.is_real {
+            let mut r = if self.shortreal_signals.contains(&id) {
+                Value::from_f64(val.to_f64() as f32 as f64)
+            } else if val.is_real {
                 val.clone()
             } else {
                 Value::from_f64(val.to_f64())
@@ -4791,6 +5061,21 @@ impl Simulator {
         applied
     }
 
+    /// A driver that evaluates to zero delay belongs to Active (§4.4.2).
+    /// Deliver its edges before an inactive continuation or NBA can observe
+    /// the old net or change the values an edge-sensitive process samples.
+    pub(super) fn drain_active_driver_updates(&mut self) {
+        if self.delayed_updates.is_empty() {
+            return;
+        }
+        let was_in_edge_cont = self.in_edge_cont;
+        self.in_edge_cont = true;
+        if self.apply_due_delayed_now() {
+            self.drain_edge_exec_rescan();
+        }
+        self.in_edge_cont = was_in_edge_cont;
+    }
+
     /// Get the next time a delayed update is due (for time advancement).
     pub(super) fn next_delayed_time(&self) -> Option<u64> {
         let a = self.delayed_updates.iter().map(|(t, _, _, _)| *t).min();
@@ -4861,7 +5146,7 @@ impl Simulator {
 
     /// Schedule a delayed signal update with an explicit delay (inertial delay model).
     pub(super) fn schedule_delayed_with_delay(&mut self, id: usize, val: Value, delay: u64) {
-        self.schedule_delayed_transition(id, val, delay, None);
+        self.schedule_delayed_transition(id, val, delay, None, None);
     }
 
     /// §10.3.3 / §28.16: the delay of a change from `old` to `new` with the
@@ -4917,6 +5202,7 @@ impl Simulator {
         val: Value,
         delay: u64,
         delay_target: Option<DelayTarget>,
+        runtime: Option<(Option<u64>, Option<u64>)>,
     ) {
         // §30.4 path-delayed net: the module paths pick the delay.
         if let Some(k) = self.module_paths.as_ref().and_then(|mp| mp.table_of(id)) {
@@ -4930,7 +5216,7 @@ impl Simulator {
         // Scalar gate outputs are the case that matters; "to 0" is judged on
         // the whole value so a vector net keeps using the rise delay unless it
         // goes fully zero.
-        let delay = if self.gate_fall_delay_by_id.is_empty() && self.gate_off_delay_by_id.is_empty()
+        let delay = if runtime.is_none() && self.gate_fall_delay_by_id.is_empty() && self.gate_off_delay_by_id.is_empty()
         {
             delay
         } else {
@@ -4950,8 +5236,10 @@ impl Simulator {
             let old_value = selected
                 .as_ref()
                 .map_or(&self.signal_table[id], |(_, old)| old);
-            let fall = self.gate_fall_delay_by_id.get(&id).copied();
-            let off = self.gate_off_delay_by_id.get(&id).copied();
+            let (fall, off) = runtime.unwrap_or_else(|| (
+                self.gate_fall_delay_by_id.get(&id).copied(),
+                self.gate_off_delay_by_id.get(&id).copied(),
+            ));
             Self::transition_delay(new_value, old_value, delay, fall, off, vector_assign)
         };
         let target_time = self.time + delay;
@@ -5238,6 +5526,32 @@ impl Simulator {
         }
     }
 
+    pub(super) fn snapshot_wide(
+        previous: &mut HashMap<usize, Value>,
+        id: usize,
+        current: &Value,
+    ) {
+        match previous.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().copy_from(current);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(current.clone());
+            }
+        }
+    }
+
+    pub(super) fn wide_edge_baseline(
+        previous: &HashMap<usize, Value>,
+        id: usize,
+        width: u32,
+    ) -> std::borrow::Cow<'_, Value> {
+        match previous.get(&id) {
+            Some(value) => std::borrow::Cow::Borrowed(value),
+            None => std::borrow::Cow::Owned(Value::new(width)),
+        }
+    }
+
     /// Snapshot only edge-sensitive signals + event_waiter signals into
     /// the prev_val/prev_xz parallel arrays (A3 from the compression
     /// analysis). Wide signals (> 64 bits) also update `prev_wide`.
@@ -5273,9 +5587,7 @@ impl Simulator {
             prev_val[id] = v;
             prev_xz[id] = x;
             if signal_widths[id] > 64 {
-                if let Some(p) = prev_wide.get_mut(&id) {
-                    p.copy_from(&signal_table[id]);
-                }
+                Simulator::snapshot_wide(prev_wide, id, &signal_table[id]);
             }
         }
         // Hot loop: this runs over the WHOLE edge-signal set on every snapshot
@@ -5311,9 +5623,7 @@ impl Simulator {
                     pv[id] = v;
                     px[id] = x;
                     if widths[id] > 64 {
-                        if let Some(p) = pw.get_mut(&id) {
-                            p.copy_from(&st[id]);
-                        }
+                        Self::snapshot_wide(pw, id, &st[id]);
                     }
                     continue;
                 }
@@ -5325,9 +5635,7 @@ impl Simulator {
                     *px.get_unchecked_mut(id) = x;
                 }
                 if unsafe { *widths.get_unchecked(id) } > 64 {
-                    if let Some(p) = pw.get_mut(&id) {
-                        p.copy_from(sv);
-                    }
+                    Self::snapshot_wide(pw, id, sv);
                 }
             }
         }
@@ -5363,13 +5671,9 @@ impl Simulator {
     /// Check edge: compare signal_table[id] vs (prev_val[id], prev_xz[id]).
     #[inline]
     pub(super) fn check_edge_id(&self, id: usize, edge: EdgeKind) -> bool {
-        self.edge_fires_prev(
-            id,
-            edge,
-            self.prev_val[id],
-            self.prev_xz[id],
-            self.prev_wide.get(&id),
-        )
+        let wide = (self.signal_widths[id] > 64 && matches!(edge, EdgeKind::AnyEdge))
+            .then(|| Self::wide_edge_baseline(&self.prev_wide, id, self.signal_widths[id]));
+        self.edge_fires_prev(id, edge, self.prev_val[id], self.prev_xz[id], wide.as_deref())
     }
 
     /// Edge comparison against an EXPLICIT prev baseline (rather than the
@@ -5630,5 +5934,31 @@ impl Simulator {
             return;
         }
         self.check_edges_inner(None, false);
+    }
+}
+
+#[cfg(test)]
+mod wide_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn untouched_wide_cells_share_an_implicit_initial_baseline() {
+        let mut sim = crate::simulate(
+            "module tb; logic [129:0] mem[0:127]; initial $finish; endmodule",
+            0,
+        )
+        .unwrap();
+        let id = *sim.signal_name_to_id.get("mem[3]").unwrap();
+        assert!(!sim.prev_wide.contains_key(&id));
+        assert_eq!(sim.preponed_value_of(id), Value::new(130));
+        sim.signal_table[id] = Value::new(130);
+        assert!(!sim.check_edge_id(id, EdgeKind::AnyEdge));
+        sim.signal_table[id].set_bit(129, LogicBit::Z);
+        assert!(sim.check_edge_id(id, EdgeKind::AnyEdge));
+        sim.edge_signal_ids.push(id);
+        sim.snapshot_edge_signals_full();
+        assert!(!sim.check_edge_id(id, EdgeKind::AnyEdge));
+        assert_eq!(sim.preponed_value_of(id).get_bit(129), LogicBit::Z);
+        assert!(!sim.prev_wide.contains_key(&(id + 1)));
     }
 }

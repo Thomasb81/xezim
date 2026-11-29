@@ -41,6 +41,8 @@ const QUEUED_SNAP: u8 = 8;
 struct SigWatchers {
     /// Parked waiters among `seqs`.
     live: u32,
+    /// Position in `EventWaiters::live_signals` while `live > 0`.
+    live_pos: usize,
     /// Their sequence numbers, with those of waiters that left since
     /// (dropped when the list is next purged).
     seqs: Vec<u64>,
@@ -101,6 +103,9 @@ pub(super) struct EventWaiters {
     hook_stamp: u64,
     /// Scratch for the drain's candidates.
     pub(super) cand_buf: Vec<u64>,
+    /// Signal IDs with live indexed waiters, kept dense on insertion/removal.
+    /// With at most 16 IDs, this is a compact filter before probing `watch`.
+    live_signals: Vec<u32>,
 }
 
 impl EventWaiters {
@@ -151,6 +156,17 @@ impl EventWaiters {
         self.hooked[id >> 6] |= 1u64 << (id & 63);
     }
 
+    /// Use the compact list to filter writes when at most 16 signals are watched.
+    #[inline(always)]
+    pub(super) fn check_and_note_write(&mut self, id: usize) {
+        if self.live_signals.len() <= 16 && !self.live_signals.contains(&(id as u32)) {
+            return;
+        }
+        if id < self.watch.len() && self.watch[id] & WATCH_ANY != 0 {
+            self.note_write(id);
+        }
+    }
+
     /// A watched signal was written: queue it for whoever asked.
     #[cold]
     #[inline(never)]
@@ -197,6 +213,10 @@ impl EventWaiters {
                 let entries = &self.entries;
                 s.seqs.retain(|q| entries.contains_key(q));
             }
+            if s.live == 0 {
+                s.live_pos = self.live_signals.len();
+                self.live_signals.push(id as u32);
+            }
             s.live += 1;
             s.seqs.push(seq);
             let f = &mut self.watch[id];
@@ -222,9 +242,15 @@ impl EventWaiters {
             let Some(s) = self.sigs.get_mut(&id) else {
                 continue;
             };
-            s.live = s.live.saturating_sub(1);
+            debug_assert_ne!(s.live, 0);
+            s.live -= 1;
             if s.live == 0 {
                 s.seqs.clear();
+                let pos = s.live_pos;
+                self.live_signals.swap_remove(pos);
+                if let Some(&moved) = self.live_signals.get(pos) {
+                    self.sigs.get_mut(&(moved as usize)).unwrap().live_pos = pos;
+                }
                 if let Some(f) = self.watch.get_mut(id) {
                     *f &= !WATCH_ANY;
                 }
@@ -311,6 +337,17 @@ impl EventWaiters {
     pub(super) fn set_captured_prev(&mut self, seq: u64, k: usize, prev: (u64, u64)) {
         if let Some(p) = self.entries.get_mut(&seq) {
             p.w.captured_prev[k] = prev;
+            self.scan_all = true;
+        }
+    }
+
+    pub(super) fn set_captured_prev_wide(&mut self, seq: u64, k: usize, prev: Value) {
+        if let Some(p) = self.entries.get_mut(&seq) {
+            let n = p.w.resolved_sensitivities.len();
+            if p.w.captured_prev_wide.len() < n {
+                p.w.captured_prev_wide.resize(n, None);
+            }
+            p.w.captured_prev_wide[k] = Some(prev);
             self.scan_all = true;
         }
     }
@@ -496,7 +533,8 @@ impl Simulator {
             return false;
         }
         if !is_packed_id(id) && self.signal_widths[id] > 64 {
-            return w.captured_prev_wide[i].as_ref() == Some(&self.signal_table[id]);
+            return w.captured_prev_wide.get(i).and_then(|o| o.as_ref())
+                == Some(&self.signal_table[id]);
         }
         true
     }
@@ -713,9 +751,7 @@ impl Simulator {
             prev_val[id] = v;
             prev_xz[id] = x;
             if signal_widths[id] > 64 {
-                if let Some(p) = prev_wide.get_mut(&id) {
-                    p.copy_from(&signal_table[id]);
-                }
+                Simulator::snapshot_wide(prev_wide, id, &signal_table[id]);
             }
         }
         let by_index = self.waiter_index_on && self.time != 0;
@@ -793,10 +829,8 @@ impl Simulator {
                 }
                 let cur = self.signal_table[id].raw_bits();
                 let wide_ok = self.signal_widths[id] <= 64
-                    || self
-                        .prev_wide
-                        .get(&id)
-                        .is_none_or(|p| *p == self.signal_table[id]);
+                    || *Self::wide_edge_baseline(&self.prev_wide, id, self.signal_widths[id])
+                        == self.signal_table[id];
                 if (self.prev_val[id], self.prev_xz[id]) != cur || !wide_ok {
                     panic!(
                         "XEZIM_WAITER_INDEX_SHADOW: at time {} the snapshot skipped '{}' \

@@ -37,13 +37,19 @@ impl Simulator {
         // the current time), so it moves into the nonblocking queue ahead of
         // this drive. This drive is recorded so a whole drive issued after
         // it queues behind it (`schedule_clocking_update`).
+        let mut again = None;
         if let Some(id) = self.clocking_select_signal(target) {
             let when = self.time.saturating_add(skew);
+            let mut moved = false;
             for value in self.take_clocking_whole_drives(id, when) {
                 self.queue_clocking_whole_nba(id, value, skew);
+                moved = true;
             }
             let now = self.time;
             self.clocking_select_due.retain(|&(t, _)| t >= now);
+            if moved || self.clocking_select_due.contains(&(when, id)) {
+                again = Some(id);
+            }
             self.clocking_select_due.push((when, id));
         }
         let rvalue = self.make_intra_saved_expr(val, span);
@@ -62,11 +68,212 @@ impl Simulator {
         self.exec_statement(&Statement::new(
             StatementKind::NonblockingAssign {
                 lvalue: target.clone(),
-                delay,
+                delay: delay.map(Box::new),
                 rvalue,
             },
             span,
         ));
+        if let Some(id) = again {
+            self.supersede_clocking_drives(id, skew);
+        }
+    }
+
+    /// §14.16.2: when synchronous drives of one output mature in the same
+    /// time step, "the last value is the only value driven". Each drive is a
+    /// nonblocking update of the bits it selects, or of the whole output, so
+    /// two drives that select some of the same bits (`cb.e[0] <= 1;
+    /// cb.e[0] <= 0;`, `cb.e[1:0] <= 2'b01; cb.e[0] <= 0;`, `cb.e[0] <= 1;
+    /// cb.e <= 0;`) changed those bits twice in that step and woke `@(e)`
+    /// with the value unchanged. In the earlier updates of signal `id` that
+    /// mature with the last one queued, each bit the last one writes takes
+    /// its value, so every bit changes at most once, to its last value, and
+    /// the bits that no later drive selects keep the earlier drives' values.
+    /// Only reached when another drive of the output is due at the same time.
+    pub(super) fn supersede_clocking_drives(&mut self, id: usize, skew: u64) {
+        let when = self.time.saturating_add(skew);
+        let delayed = skew > 0;
+        // The updates of signal `id` that commit in that step, in commit
+        // order: with no skew, its whole-signal updates (`nba_fast`, which
+        // a bit select merges into) commit before the nonblocking queue. Indices
+        // only: the targets stay in the queue and are lent to
+        // `queued_drive_range` (a drive runs this on every clock edge).
+        let mut picked: Vec<NbaSlot> = Vec::new();
+        if delayed {
+            for i in 0..self.delayed_nba_queue.len() {
+                let (t, e) = &self.delayed_nba_queue[i];
+                if *t == when && self.nba_entry_writes(e, id) {
+                    picked.push(NbaSlot::Delayed(i));
+                }
+            }
+        } else {
+            for (i, e) in self.nba_fast.iter().enumerate() {
+                if e.signal_id == id {
+                    picked.push(NbaSlot::Fast(i));
+                }
+            }
+            for i in 0..self.nba_queue.len() {
+                if self.nba_entry_writes(&self.nba_queue[i], id) {
+                    picked.push(NbaSlot::Queue(i));
+                }
+            }
+        }
+        let Some((&last, earlier)) = picked.split_last() else {
+            return;
+        };
+        if earlier.is_empty() {
+            return;
+        }
+        let Some((last_id, last_lo, last_w, last_bits)) = self.queued_drive_range(last) else {
+            return;
+        };
+        if last_id != id {
+            return;
+        }
+        let last_value = self.nba_slot_value(last).resize(last_w);
+        let last_hi = last_lo + last_w;
+        for &slot in earlier {
+            let Some((eid, lo, w, bits)) = self.queued_drive_range(slot) else {
+                continue;
+            };
+            if eid != id {
+                continue;
+            }
+            // A select whose bits are not known (an element of a packed array,
+            // say) is superseded only by a drive of the same select, whole.
+            if !(bits && last_bits) {
+                if (lo, w) == (last_lo, last_w) {
+                    *self.nba_slot_value(slot) = last_value.clone();
+                }
+                continue;
+            }
+            let (from, to) = (lo.max(last_lo), (lo + w).min(last_hi));
+            if from >= to {
+                continue;
+            }
+            let value = self.nba_slot_value(slot);
+            let mut merged = value.resize(w);
+            for bit in from..to {
+                merged.set_bit(
+                    (bit - lo) as usize,
+                    last_value.get_bit((bit - last_lo) as usize),
+                );
+            }
+            *value = merged;
+        }
+    }
+
+    /// §7.4.1, §11.5.1: the physical bits a constant bit- or part-select of
+    /// a plain vector drives, as `(signal, low bit, width, true)`. A select's
+    /// value has its least significant bit at the lowest physical bit it
+    /// covers, so `w[0:1]` of `logic [0:3] w` covers bits 2 and 3, and bit 0
+    /// of its value is `w[1]`. Any other select (an element of a packed
+    /// array) gives its raw index range (`delayed_lhs_select_range`) with
+    /// `false`, which only an identical select supersedes.
+    pub(super) fn drive_select_bits(&mut self, lhs: &Expression) -> Option<(usize, u32, u32, bool)> {
+        let (base, a, b) = match &lhs.kind {
+            ExprKind::RangeSelect {
+                expr,
+                left,
+                right,
+                kind,
+            } => {
+                let l = self.eval_expr(left).to_i64()?;
+                let r = self.eval_expr(right).to_i64()?;
+                match kind {
+                    RangeKind::Constant => (expr, l, r),
+                    RangeKind::IndexedUp if r > 0 => (expr, l, l + r - 1),
+                    RangeKind::IndexedDown if r > 0 => (expr, l, l - r + 1),
+                    _ => return None,
+                }
+            }
+            ExprKind::Index { expr, index } => {
+                let i = self.eval_expr(index).to_i64()?;
+                (expr, i, i)
+            }
+            _ => return None,
+        };
+        if let ExprKind::Ident(h) = &base.kind
+            && h.path.iter().all(|s| s.selects.is_empty())
+            && let Some(id) = self.get_lhs_signal_id(base)
+        {
+            let width = self.signal_widths[id];
+            if let Some(dim) =
+                super::event_bits::vector_decl_dim(&self.module, self.name_for_id(id), width)
+            {
+                let pa = super::event_bits::label_to_phys(dim, a);
+                let pb = super::event_bits::label_to_phys(dim, b);
+                let (lo, hi) = (pa.min(pb), pa.max(pb));
+                if lo < 0 || hi >= width as i64 {
+                    return None;
+                }
+                return Some((id, lo as u32, (hi - lo + 1) as u32, true));
+            }
+        }
+        let (id, lo, w) = self.delayed_lhs_select_range(lhs)?;
+        Some((id, lo, w, false))
+    }
+
+    /// The value queued update `slot` writes.
+    fn nba_slot_value(&mut self, slot: NbaSlot) -> &mut Value {
+        match slot {
+            NbaSlot::Fast(i) => &mut self.nba_fast[i].value,
+            NbaSlot::Queue(i) => &mut self.nba_queue[i].value,
+            NbaSlot::Delayed(i) => &mut self.delayed_nba_queue[i].1.value,
+        }
+    }
+
+    /// Whether queued update `e` writes bits of signal `id` as a plain
+    /// vector: a select of it or the whole of it, outside any class object,
+    /// call frame, static local or element list.
+    fn nba_entry_writes(&self, e: &NbaEntry, id: usize) -> bool {
+        if e.elements.is_some()
+            || e.static_key.is_some()
+            || e.static_slice.is_some()
+            || e.this_handle.is_some()
+            || e.root_frame.is_some()
+        {
+            return false;
+        }
+        match &e.lhs {
+            None => e.resolved_id == Some(id),
+            Some(l) => {
+                let base = Self::select_chain_base(l).unwrap_or(l);
+                self.get_lhs_signal_id(base) == Some(id)
+            }
+        }
+    }
+
+    /// The signal, low bit and width that queued update `slot` writes: its
+    /// select's (`drive_select_bits`), or the whole signal's, and whether
+    /// those are physical bits. The target is read in place: it is taken out
+    /// of the entry for the call and put back.
+    fn queued_drive_range(&mut self, slot: NbaSlot) -> Option<(usize, u32, u32, bool)> {
+        let whole = |sim: &Self, id: usize| Some((id, 0, sim.signal_widths[id] as u32, true));
+        let entry = match slot {
+            NbaSlot::Fast(i) => {
+                let id = self.nba_fast[i].signal_id;
+                return whole(self, id);
+            }
+            NbaSlot::Queue(i) => &mut self.nba_queue[i],
+            NbaSlot::Delayed(i) => &mut self.delayed_nba_queue[i].1,
+        };
+        let (lhs, resolved) = (entry.lhs.take(), entry.resolved_id);
+        let range = match &lhs {
+            None => resolved.and_then(|id| whole(self, id)),
+            Some(l) => match &l.kind {
+                ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                    self.get_lhs_signal_id(l).and_then(|id| whole(self, id))
+                }
+                ExprKind::Ident(_) => None,
+                _ => self.drive_select_bits(l),
+            },
+        };
+        match slot {
+            NbaSlot::Queue(i) => self.nba_queue[i].lhs = lhs,
+            NbaSlot::Delayed(i) => self.delayed_nba_queue[i].1.lhs = lhs,
+            NbaSlot::Fast(_) => {}
+        }
+        range
     }
 
     /// §14.3: the element signals (`net[i]`, with `i`) of clockvar net `net`
@@ -155,6 +362,7 @@ impl Simulator {
             .any(|&(t, sid)| t == when && sid == id)
         {
             self.queue_clocking_whole_nba(id, value, delay);
+            self.supersede_clocking_drives(id, delay);
             return;
         }
         self.delayed_updates.push((when, id, value, None));
@@ -733,6 +941,11 @@ impl Simulator {
                 for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
                     waiter.captured_prev[i] = self.term_raw_bits(sid.signal_id);
                     if let Some(v) = self.term_wide_value(sid.signal_id) {
+                        if waiter.captured_prev_wide.len() < waiter.resolved_sensitivities.len() {
+                            waiter
+                                .captured_prev_wide
+                                .resize(waiter.resolved_sensitivities.len(), None);
+                        }
                         waiter.captured_prev_wide[i] = Some(v);
                     }
                 }
@@ -875,9 +1088,12 @@ impl Simulator {
         }
     }
 
-    /// §16.4: record a deferred assertion's outcome; its action block runs
+    /// §16.4: queue a deferred assertion's report; its action block runs
     /// when the report matures. Arguments of a subroutine-call action are
-    /// evaluated now, as §16.4 requires.
+    /// evaluated now, as §16.4 requires. The outcome is counted only when
+    /// the report matures (`mature_deferred_asserts`): a report flushed
+    /// because its process resumed in the same time slot (§16.4.2), or
+    /// superseded by a re-execution of its `always_comb`, is no attempt.
     pub(super) fn queue_deferred_assert(
         &mut self,
         a: &crate::ast::stmt::AssertionStatement,
@@ -891,28 +1107,16 @@ impl Simulator {
             crate::ast::stmt::AssertionKind::Cover => 2,
         };
         let src = self.current_src_file();
-        let stat_key = Self::assert_stat_key(a.span.start, src);
+        let stat_key = Self::assert_stat_key(a.span.start as usize, src);
         self.note_assert_label(stat_key, label);
-        let entry = self
-            .assertion_stats
-            .entry(stat_key)
-            .or_insert(AssertionStat {
-                kind: kind_tag,
-                loc: Some((src, a.span.start)),
-                pass_count: 0,
-                fail_count: 0,
-            });
-        if passed {
-            entry.pass_count += 1;
-        } else {
-            entry.fail_count += 1;
-        }
         // An `always_comb` / `always @*` the settle runs as a comb entry is
         // not the process that happens to be current (whose resumption, a
         // §16.4.2 flush point, would drop the report): its reports belong to
-        // no process, keyed by the block's scope instead.
-        let (pid, comb_scope) = if self.settling {
-            (usize::MAX, self.name_resolve_hint.borrow().clone())
+        // no process, keyed by the scope `%m` names instead. The copies of a
+        // generate loop share the statement, and can share the settle's
+        // name hint, but each has its own `%m` path.
+        let (pid, comb_scope) = if self.settling || self.comb_direct_eval {
+            (usize::MAX, Some(self.m_path()))
         } else {
             (self.current_pid, None)
         };
@@ -926,9 +1130,7 @@ impl Simulator {
         // has no failure action).
         let default_error_scope =
             (action.is_none() && !passed && kind_tag != 2).then(|| self.m_path());
-        if action.is_none() && default_error_scope.is_none() {
-            return;
-        }
+        // A report with no action still matures, to be counted then.
         let ctl = self.imm_assert_ident(a);
         self.deferred_asserts.push(DeferredReport {
             pid,
@@ -941,6 +1143,9 @@ impl Simulator {
             this_handle: self.this_stack.last().copied().flatten(),
             class_context: self.class_context_stack.last().cloned().flatten(),
             ctl,
+            stat_key,
+            stat_kind: kind_tag,
+            stat_loc: (src, a.span.start as usize),
         });
     }
 
@@ -996,9 +1201,63 @@ impl Simulator {
     pub(super) fn mature_deferred_asserts(&mut self) {
         let mut pending = std::mem::take(&mut self.deferred_asserts);
         pending.sort_by_key(|d| d.kind == crate::ast::stmt::DeferredAssertion::Final);
-        for d in pending {
+        // §16.4: the `#0` reports mature together in the Observed region and
+        // the `final` ones in the Postponed region, before any of their
+        // actions run, so each group is counted on reaching its region and a
+        // `$finish` in one report's action leaves the others counted. A
+        // region a `$finish` kept the slot from reaching matures nothing.
+        let at = pending
+            .iter()
+            .position(|d| d.kind == crate::ast::stmt::DeferredAssertion::Final)
+            .unwrap_or(pending.len());
+        let finals = pending.split_off(at);
+        for group in [pending, finals] {
+            if !self.finished {
+                for d in &group {
+                    self.count_deferred_report(d);
+                }
+            }
+            self.run_deferred_actions(group);
+        }
+    }
+
+    /// Count one matured deferred report in its statement's `assertion_stats`
+    /// entry (§16.4.2).
+    fn count_deferred_report(&mut self, d: &DeferredReport) {
+        let entry = self.assertion_stats.entry(d.stat_key).or_insert(AssertionStat {
+            kind: d.stat_kind,
+            loc: Some(d.stat_loc),
+            pass_count: 0,
+            fail_count: 0,
+        });
+        if d.passed {
+            entry.pass_count += 1;
+        } else {
+            entry.fail_count += 1;
+        }
+    }
+    /// The pending `#0` reports alone (Observed region), counted before any
+    /// of their actions run; the `final` ones wait for the Postponed region.
+    pub(super) fn mature_deferred_observed(&mut self) {
+        let (zero, finals): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_asserts)
+            .into_iter()
+            .partition(|d| d.kind != crate::ast::stmt::DeferredAssertion::Final);
+        self.deferred_asserts = finals;
+        if !self.finished {
+            for d in &zero {
+                self.count_deferred_report(d);
+            }
+        }
+        self.run_deferred_actions(zero);
+    }
+
+    /// The actions of matured deferred reports (see `mature_deferred_asserts`).
+    fn run_deferred_actions(&mut self, group: Vec<DeferredReport>) {
+        for d in group {
             if self.finished {
-                if !d.passed {
+                // Only a report with a failure action left to run is noted:
+                // a cover that did not match has none (§16.14.3).
+                if !d.passed && (d.action.is_some() || d.default_error_scope.is_some()) {
                     let loc = self
                         .span_file_line_in(d.span, None)
                         .unwrap_or_else(|| "?".to_string());
@@ -1074,7 +1333,15 @@ impl Simulator {
     /// `$time`, `$stime`, `$realtime` change every step (LRM §21.2.3).
     pub(super) fn is_monitor_time_arg(e: &Expression) -> bool {
         matches!(&e.kind, ExprKind::SystemCall { name, .. }
-            if matches!(name.as_str(), "$time" | "$stime" | "$realtime"))
+        if matches!(
+            name.as_str(),
+            "$time"
+                | "$stime"
+                | "$realtime"
+                | "$__xz_time_at"
+                | "$__xz_stime_at"
+                | "$__xz_realtime_at"
+        ))
     }
 
     /// The design root is the synthetic multi-top wrapper (§23.3.3): its
@@ -1179,7 +1446,7 @@ impl Simulator {
                         .instances
                         .iter()
                         .filter(|i| i.def_name == enc)
-                        .map(|i| i.path.clone())
+                        .map(|i| i.path.to_string())
                         .collect::<Vec<_>>();
                     // §8.3 / §23.6: canonical module-class names already
                     // include their owner. Adding it again made reads miss
@@ -1314,7 +1581,7 @@ impl Simulator {
                     .chain(m.dynamic_arrays.iter())
                     .chain(m.queue_vars.iter())
                     .chain(m.struct_members.keys())
-                    .chain(m.instances.iter().map(|i| &i.path))
+                    .chain(m.instances.iter().map(|i| &*i.path))
                     .filter_map(|k| k.strip_prefix(pre.as_str()))
                     .filter(|r| !r.contains('.') && !r.contains('['))
                     .map(str::to_string)
@@ -1429,4 +1696,13 @@ impl Simulator {
         }
         out
     }
+}
+
+/// A queued update of a signal: an entry of `nba_fast`, `nba_queue` or
+/// `delayed_nba_queue` (`Simulator::supersede_clocking_drives`).
+#[derive(Clone, Copy)]
+enum NbaSlot {
+    Fast(usize),
+    Queue(usize),
+    Delayed(usize),
 }

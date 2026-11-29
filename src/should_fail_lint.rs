@@ -42,7 +42,11 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
     // segments of the parameter keys and the classes every unit sees.
     let _leaves = ParamLeaves::install(elab);
     let global = global_classes(defs);
-    let views = InstanceViews::build(elab);
+    // One set of per-instance views, shared with the type lint's generate
+    // selection (a large design has many instances and parameters).
+    let gen_sel = GenerateSelection::new(elab);
+    let views = &gen_sel.views;
+    let elaborated = elaborated_definitions(defs, elab);
     for def in defs {
         match def {
             SourceDefinition::Class(c) => check_class(c, &mut errs),
@@ -66,6 +70,7 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                     params: &m.params,
                     ports: &m.ports,
                     items: &m.items,
+                    elaborated: elaborated.as_ref().is_none_or(|e| e.contains(&m.name.name)),
                 };
                 check_unit(
                     &unit, defs, elab, &global, &pkg_decls, &pkg_names, &mut errs,
@@ -78,17 +83,25 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                     &m.name.name,
                     &m.items,
                     scope,
-                    &views,
+                    views,
                     &local_types,
                     &mut errs,
                 );
-                check_proc_net_assign(&m.ports, &m.items, &mut errs);
+                check_proc_net_assign(&m.name.name, &m.ports, &m.items, elab, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_unpacked_pattern_counts(&m.items, &mut errs);
                 check_stream_widths(&m.items, scope, &mut errs);
                 check_wildcard_cmp(&m.items, elab, &mut errs);
-                check_instantiations(&m.items, &port_map, &mut errs);
-                check_implicit_ports(&m.ports, &m.items, &port_map, &mut errs);
+                if unit.elaborated {
+                    check_instantiations(&m.items, &port_map, &mut errs);
+                    check_implicit_ports(
+                        &m.ports,
+                        &m.items,
+                        m.default_net_type.is_some(),
+                        &port_map,
+                        &mut errs,
+                    );
+                }
             }
             SourceDefinition::Interface(m) => {
                 let unit = Unit {
@@ -96,6 +109,7 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                     params: &m.params,
                     ports: &m.ports,
                     items: &m.items,
+                    elaborated: elaborated.as_ref().is_none_or(|e| e.contains(&m.name.name)),
                 };
                 check_unit(
                     &unit, defs, elab, &global, &pkg_decls, &pkg_names, &mut errs,
@@ -108,7 +122,7 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                     &m.name.name,
                     &m.items,
                     scope,
-                    &views,
+                    views,
                     &local_types,
                     &mut errs,
                 );
@@ -116,8 +130,16 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                 check_wildcard_cmp(&m.items, elab, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_unpacked_pattern_counts(&m.items, &mut errs);
-                check_instantiations(&m.items, &port_map, &mut errs);
-                check_implicit_ports(&m.ports, &m.items, &port_map, &mut errs);
+                if unit.elaborated {
+                    check_instantiations(&m.items, &port_map, &mut errs);
+                    check_implicit_ports(
+                        &m.ports,
+                        &m.items,
+                        m.default_net_type.is_some(),
+                        &port_map,
+                        &mut errs,
+                    );
+                }
             }
             SourceDefinition::Program(m) => {
                 let unit = Unit {
@@ -125,6 +147,7 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                     params: &m.params,
                     ports: &m.ports,
                     items: &m.items,
+                    elaborated: elaborated.as_ref().is_none_or(|e| e.contains(&m.name.name)),
                 };
                 check_unit(
                     &unit, defs, elab, &global, &pkg_decls, &pkg_names, &mut errs,
@@ -137,7 +160,7 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                     &m.name.name,
                     &m.items,
                     scope,
-                    &views,
+                    views,
                     &local_types,
                     &mut errs,
                 );
@@ -146,8 +169,16 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
                 check_program_items(&m.items, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_unpacked_pattern_counts(&m.items, &mut errs);
-                check_instantiations(&m.items, &port_map, &mut errs);
-                check_implicit_ports(&m.ports, &m.items, &port_map, &mut errs);
+                if unit.elaborated {
+                    check_instantiations(&m.items, &port_map, &mut errs);
+                    check_implicit_ports(
+                        &m.ports,
+                        &m.items,
+                        m.default_net_type.is_some(),
+                        &port_map,
+                        &mut errs,
+                    );
+                }
             }
             SourceDefinition::Package(p) => {
                 use xezim_core::ast::decl::PackageItem;
@@ -177,7 +208,7 @@ pub fn lint_should_fail(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> 
     check_nettype_partial_drivers(defs, elab, &mut errs);
     check_named_block_refs(defs, &mut errs);
     if xezim_core::sv_parser::strict_checks() {
-        errs.extend(crate::type_lint::check(defs, elab));
+        errs.extend(crate::type_lint::check_with_selection(defs, elab, &gen_sel));
         // §23.8: a hierarchical name that does not resolve is an error.
         errs.extend(crate::hier_ref_lint::check(defs, elab));
     }
@@ -190,6 +221,9 @@ struct Unit<'a> {
     params: &'a [xezim_core::ast::decl::ParameterDeclaration],
     ports: &'a PortList,
     items: &'a [ModuleItem],
+    /// Some instance of the definition may be elaborated (see
+    /// `elaborated_definitions`); its instantiations are judged only then.
+    elaborated: bool,
 }
 
 /// The declaration and reference checks shared by modules, interfaces and
@@ -209,10 +243,12 @@ fn check_unit<'a>(
     check_pattern_counts(defs, u.items, elab, is_top, errs);
     check_foreach_dims(u.items, errs);
     check_select_depth(u.items, errs);
-    check_port_actuals(defs, u.items, errs);
+    if u.elaborated {
+        check_port_actuals(defs, u.items, errs);
+    }
     check_generate_block_names(u.items, errs);
     check_system_task_values(u.items, errs);
-    check_wildcard_import_conflicts(u.ports, u.params, u.items, pkg_decls, errs);
+    check_wildcard_import_conflicts(u.name, u.ports, u.params, u.items, pkg_decls, errs);
     check_imported_hier_refs(defs, u.items, pkg_decls, errs);
     let classes = visible_classes(global, u.items);
     check_inherited_local_access(&classes, u.items, errs);
@@ -463,77 +499,234 @@ fn check_array_flat_init(d: &VarDeclarator, scope: ConstScope, errs: &mut Vec<St
     }
 }
 
-/// §6.5: a net (an explicit `wire`/`tri`/... declaration) may not be the target
-/// of a procedural assignment (`=`/`<=` inside always/initial) — only a
-/// continuous assignment or `force`. Catches `wire w; initial w = ...;`.
-/// Nets are the explicit NetDeclarations and the ANSI output ports that
-/// §23.2.2.3 makes nets (`output b`, `output [3:0] c`, `output wire d`, and
-/// the ports inheriting from one); `output logic q` / `output reg q` are
-/// variables. Only `=`/`<=` targets are checked (force/release/assign are
-/// separate statement kinds).
-fn check_proc_net_assign(ports: &PortList, items: &[ModuleItem], errs: &mut Vec<String>) {
-    use std::collections::HashSet;
-    let mut nets: HashSet<String> = HashSet::new();
-    for it in items {
-        if let ModuleItem::NetDeclaration(nd) = it {
-            for d in &nd.declarators {
-                nets.insert(d.name.name.clone());
+/// §6.5/§10.4: procedural writes require variable lvalues.
+fn check_proc_net_assign(
+    module: &str,
+    ports: &PortList,
+    items: &[ModuleItem],
+    elab: &ElaboratedModule,
+    errs: &mut Vec<String>,
+) {
+    if !items.iter().any(|item| {
+        matches!(
+            item,
+            ModuleItem::AlwaysConstruct(_)
+                | ModuleItem::InitialConstruct(_)
+                | ModuleItem::FinalConstruct(_)
+                | ModuleItem::FunctionDeclaration(_)
+                | ModuleItem::TaskDeclaration(_)
+        )
+    }) {
+        return;
+    }
+    let mut nets = HashSet::new();
+    let mut implicit_output_nets = HashSet::new();
+    for item in items {
+        match item {
+            ModuleItem::NetDeclaration(nd) => {
+                nets.extend(nd.declarators.iter().map(|d| d.name.name.as_str()));
             }
+            ModuleItem::DataDeclaration(d) => {
+                // User nettypes use the data declaration syntax. The top's
+                // elaborated net table distinguishes them from typedefs.
+                for decl in &d.declarators {
+                    let name = decl.name.name.as_str();
+                    if d.net_type.is_some()
+                        || (module == elab.name
+                            && matches!(d.data_type, DataType::TypeReference { .. })
+                            && elab.nets.contains(name)
+                            && !elab.implicit_nets.contains(name))
+                    {
+                        nets.insert(name);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if let PortList::Ansi(ps) = ports {
         let mut prev_net = false;
+        let mut prev_implicit_net = false;
         for p in ps {
             let omitted =
                 p.direction.is_none() && p.net_type.is_none() && !p.var_kw && p.data_type.is_none();
-            // A port that carries a variable type is a variable: the parser
-            // copies a net kind into a port that inherits `output reg` from
-            // its predecessor (`output reg q, r`), so the net kind alone
-            // does not decide.
+            let implicit = p.net_type.is_none()
+                && p.direction == Some(PortDirection::Output)
+                && !p.var_kw
+                && matches!(p.data_type, None | Some(DataType::Implicit { .. }));
             let net = if omitted {
                 prev_net
             } else {
-                p.direction == Some(PortDirection::Output)
-                    && !p.var_kw
-                    && matches!(p.data_type, None | Some(DataType::Implicit { .. }))
+                p.net_type.is_some() && !p.var_kw || implicit
             };
             if net {
-                nets.insert(p.name.name.clone());
+                nets.insert(p.name.name.as_str());
+            }
+            if implicit || (omitted && prev_implicit_net) {
+                implicit_output_nets.insert(p.name.name.as_str());
             }
             prev_net = net;
-        }
-        // A body declaration of the same name is not a net port (and is
-        // diagnosed elsewhere if illegal).
-        for it in items {
-            if let ModuleItem::DataDeclaration(d) = it {
-                for dc in &d.declarators {
-                    nets.remove(&dc.name.name);
-                }
-            }
+            prev_implicit_net = implicit || (omitted && prev_implicit_net);
         }
     }
     if nets.is_empty() {
         return;
     }
-    let mut flagged: HashSet<String> = HashSet::new();
-    for it in items {
-        let stmt = match it {
-            ModuleItem::AlwaysConstruct(a) => &a.stmt,
-            ModuleItem::InitialConstruct(i) => &i.stmt,
-            ModuleItem::FinalConstruct(_) => continue,
-            _ => continue,
-        };
-        for_each_proc_assign_lhs(stmt, &mut |lv| {
-            if let Some(b) = base_ident(lv) {
-                if nets.contains(&b) && flagged.insert(b.clone()) {
-                    errs.push(format!(
-                        "net '{}' is the target of a procedural assignment (LRM 1800-2017 \
-                         §6.5 — nets need a continuous assignment)",
-                        b
-                    ));
+    let mut flagged = HashSet::new();
+    let mut emit = |name: &str| {
+        if nets.contains(name) && flagged.insert(name.to_owned()) {
+            let mut message = format!(
+                "net '{name}' is the target of a procedural assignment (LRM 1800-2017 §6.5 — nets need a continuous assignment)"
+            );
+            if implicit_output_nets.contains(name) {
+                use std::fmt::Write;
+                let _ = write!(
+                    message,
+                    ". Output port '{name}' in module '{module}' is a net because its declaration has no explicit data type (§23.2.2.3). Use an explicit variable type such as `output logic` for procedural assignments"
+                );
+            }
+            errs.push(message);
+        }
+    };
+    for item in items {
+        let mut locals = Vec::new();
+        match item {
+            ModuleItem::AlwaysConstruct(ac) => {
+                visit_proc_net_writes(&ac.stmt, &mut locals, &mut emit)
+            }
+            ModuleItem::InitialConstruct(ic) => {
+                visit_proc_net_writes(&ic.stmt, &mut locals, &mut emit)
+            }
+            ModuleItem::FinalConstruct(fc) => {
+                visit_proc_net_writes(&fc.stmt, &mut locals, &mut emit)
+            }
+            ModuleItem::FunctionDeclaration(func) => {
+                locals.extend(func.ports.iter().map(|port| port.name.name.as_str()));
+                locals.extend(func.strict_body_ports.iter().map(|port| port.name.as_str()));
+                visit_proc_net_write_list(&func.items, &mut locals, &mut emit);
+            }
+            ModuleItem::TaskDeclaration(task) => {
+                locals.extend(task.ports.iter().map(|port| port.name.name.as_str()));
+                locals.extend(task.strict_body_ports.iter().map(|port| port.name.as_str()));
+                visit_proc_net_write_list(&task.items, &mut locals, &mut emit);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn visit_proc_net_write_list<'a>(
+    statements: &'a [Statement],
+    locals: &mut Vec<&'a str>,
+    emit: &mut dyn FnMut(&str),
+) {
+    let restore = locals.len();
+    for stmt in statements {
+        if let StatementKind::VarDecl { declarators, .. }
+        | StatementKind::ParamDecl { declarators, .. } = &stmt.kind
+        {
+            locals.extend(declarators.iter().map(|decl| decl.name.name.as_str()));
+        }
+        visit_proc_net_writes(stmt, locals, emit);
+    }
+    locals.truncate(restore);
+}
+
+fn proc_net_write_target(lvalue: &Expression, locals: &[&str], emit: &mut dyn FnMut(&str)) {
+    match &lvalue.kind {
+        ExprKind::Concatenation(parts) => {
+            for part in parts {
+                proc_net_write_target(part, locals, emit);
+            }
+        }
+        ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() => {
+            let name = h.path[0].name.name.as_str();
+            if !locals.contains(&name) {
+                emit(name);
+            }
+        }
+        ExprKind::Index { expr, .. }
+        | ExprKind::RangeSelect { expr, .. }
+        | ExprKind::MemberAccess { expr, .. }
+        | ExprKind::Paren(expr) => {
+            proc_net_write_target(expr, locals, emit);
+        }
+        _ => {}
+    }
+}
+
+fn proc_net_expr_writes(expr: &Expression, locals: &[&str], emit: &mut dyn FnMut(&str)) {
+    use xezim_core::ast::expr::UnaryOp;
+    xezim_core::elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
+        ExprKind::AssignExpr { lvalue, .. } => proc_net_write_target(lvalue, locals, emit),
+        ExprKind::Unary {
+            op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
+            operand,
+        } => proc_net_write_target(operand, locals, emit),
+        _ => {}
+    });
+}
+
+fn visit_proc_net_writes<'a>(
+    stmt: &'a Statement,
+    locals: &mut Vec<&'a str>,
+    emit: &mut dyn FnMut(&str),
+) {
+    use StatementKind as K;
+    use xezim_core::ast::stmt::{ForInit, ProceduralContinuous};
+    match &stmt.kind {
+        K::BlockingAssign { lvalue, rvalue }
+        | K::NonblockingAssign { lvalue, rvalue, .. }
+        | K::ProceduralContinuous(ProceduralContinuous::Assign { lvalue, rvalue }) => {
+            proc_net_write_target(lvalue, locals, emit);
+            proc_net_expr_writes(rvalue, locals, emit);
+        }
+        K::Expr(expr) => proc_net_expr_writes(expr, locals, emit),
+        K::If {
+            condition,
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            proc_net_expr_writes(condition, locals, emit);
+            visit_proc_net_writes(then_stmt, locals, emit);
+            if let Some(other) = else_stmt {
+                visit_proc_net_writes(other, locals, emit);
+            }
+        }
+        K::Case { items, .. } => {
+            for item in items {
+                visit_proc_net_writes(&item.stmt, locals, emit);
+            }
+        }
+        K::For {
+            init, step, body, ..
+        } => {
+            let restore = locals.len();
+            for item in init {
+                match item {
+                    ForInit::VarDecl { name, .. } => locals.push(name.name.as_str()),
+                    ForInit::Assign { lvalue, .. } => proc_net_write_target(lvalue, locals, emit),
                 }
             }
-        });
+            for expr in step {
+                proc_net_expr_writes(expr, locals, emit);
+            }
+            visit_proc_net_writes(body, locals, emit);
+            locals.truncate(restore);
+        }
+        K::Foreach { body, .. }
+        | K::While { body, .. }
+        | K::DoWhile { body, .. }
+        | K::Repeat { body, .. }
+        | K::Forever { body } => visit_proc_net_writes(body, locals, emit),
+        K::SeqBlock { stmts, .. } | K::ParBlock { stmts, .. } => {
+            visit_proc_net_write_list(stmts, locals, emit);
+        }
+        K::TimingControl { stmt, .. } | K::Wait { stmt, .. } => {
+            visit_proc_net_writes(stmt, locals, emit);
+        }
+        _ => {}
     }
 }
 
@@ -570,53 +763,6 @@ fn for_each_assign_pair(stmt: &Statement, f: &mut dyn FnMut(&Expression, &Expres
         }
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
             for_each_assign_pair(stmt, f)
-        }
-        _ => {}
-    }
-}
-
-/// Root identifier of an lvalue, peeling index/part-select/member access.
-fn base_ident(e: &Expression) -> Option<String> {
-    match &e.kind {
-        ExprKind::Ident(h) if h.path.len() == 1 => Some(h.path[0].name.name.clone()),
-        ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) => base_ident(expr),
-        _ => None,
-    }
-}
-
-/// Call `f` on the lvalue of each procedural assignment (`=`/`<=`) in a
-/// statement tree.
-fn for_each_proc_assign_lhs(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
-    match &stmt.kind {
-        StatementKind::BlockingAssign { lvalue, .. }
-        | StatementKind::NonblockingAssign { lvalue, .. } => f(lvalue),
-        StatementKind::If {
-            then_stmt,
-            else_stmt,
-            ..
-        } => {
-            for_each_proc_assign_lhs(then_stmt, f);
-            if let Some(e) = else_stmt {
-                for_each_proc_assign_lhs(e, f);
-            }
-        }
-        StatementKind::Case { items, .. } => items
-            .iter()
-            .for_each(|it| for_each_proc_assign_lhs(&it.stmt, f)),
-        StatementKind::For { body, .. }
-        | StatementKind::Foreach { body, .. }
-        | StatementKind::While { body, .. }
-        | StatementKind::DoWhile { body, .. }
-        | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body } => for_each_proc_assign_lhs(body, f),
-        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            stmts.iter().for_each(|s| for_each_proc_assign_lhs(s, f))
-        }
-        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            for_each_proc_assign_lhs(stmt, f)
         }
         _ => {}
     }
@@ -712,7 +858,7 @@ impl InstanceViews {
         // Instance path -> (definition, index of its view in `by_def`).
         let mut slots: HashMap<&str, (&str, usize)> = HashMap::default();
         for inst in &elab.instances {
-            let views = by_def.entry(inst.def_name.clone()).or_default();
+            let views = by_def.entry(inst.def_name.to_string()).or_default();
             views.push(ParamMap::default());
             slots.insert(
                 inst.path.as_str(),
@@ -745,6 +891,139 @@ impl InstanceViews {
         self.by_def.get(def).map_or(&[], Vec::as_slice)
     }
 }
+
+/// §27.5: which branches of a definition's conditional generate constructs
+/// the elaborated design holds. Only the branch a construct's constant
+/// selects is elaborated, so a check of the definition's source must not
+/// judge a branch no instance selects: `if (Full) assign o = r.missing;`
+/// is legal while every instance has `Full = 0`.
+pub(crate) struct GenerateSelection<'a> {
+    elab: &'a ElaboratedModule,
+    views: InstanceViews,
+}
+
+impl<'a> GenerateSelection<'a> {
+    pub(crate) fn new(elab: &'a ElaboratedModule) -> Self {
+        GenerateSelection {
+            elab,
+            views: InstanceViews::build(elab),
+        }
+    }
+
+    /// The scope of the top, or of each elaborated instance of `def`; empty
+    /// when nothing elaborates `def`.
+    fn scopes(&self, def: &str) -> Vec<ConstScope<'_>> {
+        let top = ConstScope::of(self.elab, def);
+        if top.top {
+            return vec![top];
+        }
+        self.views
+            .of(def)
+            .iter()
+            .map(|v| ConstScope::instance(self.elab, v, &self.views.scoped))
+            .collect()
+    }
+
+    /// The value of a condition in `scope`, when it is certain there.
+    fn known(scope: ConstScope, e: &Expression) -> Option<i64> {
+        if width_is_confident(e, scope) {
+            scope.value(e)
+        } else {
+            None
+        }
+    }
+
+    /// For each branch of a generate `if` of `def` (`None` is the final
+    /// `else`), the instances that elaborate it, out of `reach`, the ones
+    /// that elaborate the enclosing branch (None: every instance, or not
+    /// known). A branch no instance in `reach` selects gets an empty set.
+    /// Every branch keeps `reach` when one instance's choice is not certain,
+    /// and gets None when nothing elaborates `def`.
+    pub(crate) fn if_branches(
+        &self,
+        def: &str,
+        conds: &[Option<&Expression>],
+        reach: &GenReach,
+    ) -> Vec<GenReach> {
+        self.select(def, conds.len(), reach, |scope| {
+            for (i, c) in conds.iter().enumerate() {
+                match c.map(|c| Self::known(scope, c)) {
+                    None => return Some(Some(i)),
+                    Some(Some(0)) => {}
+                    Some(Some(_)) => return Some(Some(i)),
+                    Some(None) => return None,
+                }
+            }
+            Some(None)
+        })
+    }
+
+    /// For each arm of a generate `case` of `def` (an empty list of values
+    /// is the `default`), the instances that elaborate it, as for
+    /// [`Self::if_branches`].
+    pub(crate) fn case_arms(
+        &self,
+        def: &str,
+        selector: &Expression,
+        arms: &[&[Expression]],
+        reach: &GenReach,
+    ) -> Vec<GenReach> {
+        self.select(def, arms.len(), reach, |scope| {
+            let sel = Self::known(scope, selector)?;
+            for (i, vals) in arms.iter().enumerate() {
+                let mut hit = false;
+                for v in vals.iter() {
+                    hit |= Self::known(scope, v)? == sel;
+                }
+                if hit {
+                    return Some(Some(i));
+                }
+            }
+            Some(arms.iter().position(|vals| vals.is_empty()))
+        })
+    }
+
+    /// Splits `reach` among `n` branches by `choose`, which gives the branch
+    /// one instance elaborates (`Some(None)`: none of them), or None when it
+    /// is not certain.
+    fn select(
+        &self,
+        def: &str,
+        n: usize,
+        reach: &GenReach,
+        choose: impl Fn(ConstScope) -> Option<Option<usize>>,
+    ) -> Vec<GenReach> {
+        let scopes = self.scopes(def);
+        if scopes.is_empty() {
+            return vec![None; n];
+        }
+        let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let all: Vec<usize>;
+        let members = match reach {
+            Some(r) => r.as_slice(),
+            None => {
+                all = (0..scopes.len()).collect();
+                &all
+            }
+        };
+        for &k in members {
+            let Some(&scope) = scopes.get(k) else {
+                return vec![reach.clone(); n];
+            };
+            match choose(scope) {
+                Some(Some(i)) => out[i].push(k),
+                Some(None) => {}
+                None => return vec![reach.clone(); n],
+            }
+        }
+        out.into_iter().map(Some).collect()
+    }
+}
+
+/// The instances of a definition (indices of its scopes in
+/// `GenerateSelection`) that elaborate a generate branch; None for every
+/// instance, or when that is not known.
+pub(crate) type GenReach = Option<Vec<usize>>;
 
 /// A fold in a `ConstScope`.
 enum Folded {
@@ -1143,7 +1422,7 @@ fn check_stream_widths(items: &[ModuleItem], scope: ConstScope, errs: &mut Vec<S
                     check_stream_decl(
                         &d.data_type,
                         decl.dimensions.is_empty(),
-                        &decl.init,
+                        decl.init.as_deref(),
                         &decl.name.name,
                         &vw,
                         scope,
@@ -1183,7 +1462,7 @@ fn check_stmt_stream(
             check_stream_decl(
                 data_type,
                 decl.dimensions.is_empty(),
-                &decl.init,
+                decl.init.as_deref(),
                 &decl.name.name,
                 vw,
                 scope,
@@ -1196,7 +1475,7 @@ fn check_stmt_stream(
 fn check_stream_decl(
     dt: &DataType,
     dims_empty: bool,
-    init: &Option<Expression>,
+    init: Option<&Expression>,
     name: &str,
     vw: &std::collections::HashMap<String, u32>,
     scope: ConstScope,
@@ -2530,6 +2809,74 @@ fn build_port_map(defs: &[&SourceDefinition]) -> HashMap<String, HashSet<String>
     m
 }
 
+/// The definitions some elaborated instance may come from: the root, the
+/// definition of every elaborated instance, and whatever an instantiation in
+/// one of those reaches in the source (in any generate branch, or bound in
+/// with `bind`), so the set errs on the side of checking. Port connections
+/// are checked at elaboration (§23.3.2, §23.3.3), so a definition outside the
+/// set — another top-level module that `-s` did not select — has none of its
+/// instantiations judged. None when the elaboration recorded no instances.
+fn elaborated_definitions(
+    defs: &[&SourceDefinition],
+    elab: &ElaboratedModule,
+) -> Option<HashSet<String>> {
+    if elab.instances.is_empty() {
+        return None;
+    }
+    fn instantiated(items: &[ModuleItem], out: &mut Vec<String>) {
+        for it in items {
+            match it {
+                ModuleItem::ModuleInstantiation(mi) => out.push(mi.module_name.name.clone()),
+                ModuleItem::Bind(b) => out.push(b.instantiation.module_name.name.clone()),
+                ModuleItem::GenerateRegion(g) => instantiated(&g.items, out),
+                ModuleItem::GenerateIf(g) => {
+                    g.branches.iter().for_each(|(_, i)| instantiated(i, out))
+                }
+                ModuleItem::GenerateFor(g) => instantiated(&g.items, out),
+                ModuleItem::GenerateCase(g) => {
+                    g.arms.iter().for_each(|a| instantiated(&a.items, out))
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut kids: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut bound: Vec<String> = Vec::new();
+    for def in defs {
+        let (name, items) = match def {
+            SourceDefinition::Module(m) => (&m.name.name, &m.items),
+            SourceDefinition::Interface(m) => (&m.name.name, &m.items),
+            SourceDefinition::Program(m) => (&m.name.name, &m.items),
+            _ => continue,
+        };
+        let mut out = Vec::new();
+        instantiated(items, &mut out);
+        bound.extend(items.iter().filter_map(|it| match it {
+            ModuleItem::Bind(b) => Some(b.instantiation.module_name.name.clone()),
+            _ => None,
+        }));
+        kids.insert(name.as_str(), out);
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = std::iter::once(elab.name.clone())
+        .chain(elab.instances.iter().map(|i| i.def_name.to_string()))
+        .chain(bound)
+        .chain(
+            elab.resolved_binds
+                .values()
+                .flatten()
+                .map(|b| b.instantiation.module_name.name.clone()),
+        )
+        .collect();
+    while let Some(n) = stack.pop() {
+        if let Some(k) = kids.get(n.as_str()) {
+            stack.extend(k.iter().filter(|k| !seen.contains(*k)).cloned());
+        }
+        seen.insert(n);
+    }
+    Some(seen)
+}
+
 /// §23.3.2: a `.name(...)` (or `.name` implicit) connection in an instantiation
 /// must refer to a port that the target module actually declares.
 fn check_instantiations(
@@ -2546,7 +2893,7 @@ fn check_instantiations(
         };
         for instance in &inst.instances {
             for conn in &instance.connections {
-                if let xezim_core::ast::decl::PortConnection::Named { name, .. } = conn {
+                if let Some(name) = conn.named_port() {
                     if !ports.contains(&name.name) {
                         errs.push(format!(
                             "port '{}' is not a port of module '{}' (LRM 1800-2017 §23.3.2)",
@@ -2562,7 +2909,11 @@ fn check_instantiations(
 /// Names visible in a module scope for implicit-port matching. Returns None
 /// (bailing the check) when the scope can gain names we don't track here — any
 /// package import or generate construct — to avoid false positives.
-fn collect_scope_names(ports: &PortList, items: &[ModuleItem]) -> Option<HashSet<String>> {
+fn collect_scope_names(
+    ports: &PortList,
+    items: &[ModuleItem],
+    allow_implicit_nets: bool,
+) -> Option<HashSet<String>> {
     use xezim_core::ast::decl::ParameterKind;
     let mut names: HashSet<String> = HashSet::new();
     match ports {
@@ -2618,6 +2969,26 @@ fn collect_scope_names(ports: &PortList, items: &[ModuleItem]) -> Option<HashSet
             ModuleItem::ModuleInstantiation(mi) => {
                 for inst in &mi.instances {
                     names.insert(inst.name.name.clone());
+                    // §6.10: an undeclared identifier in an instance's port
+                    // connection list is an implicit scalar net of this scope,
+                    // so a `.name` / `.*` elsewhere in the scope binds to it.
+                    if allow_implicit_nets {
+                        for conn in &inst.connections {
+                            match conn {
+                                xezim_core::ast::decl::PortConnection::Ordered(Some(e))
+                                | xezim_core::ast::decl::PortConnection::Named {
+                                    expr: Some(e),
+                                    ..
+                                } => collect_implicit_net_names(e, &mut names),
+                                xezim_core::ast::decl::PortConnection::NamedIdent {
+                                    actual, ..
+                                } => {
+                                    names.insert(actual.name.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2626,16 +2997,71 @@ fn collect_scope_names(ports: &PortList, items: &[ModuleItem]) -> Option<HashSet
     Some(names)
 }
 
+/// The identifiers of a port actual that §6.10 declares as implicit nets when
+/// nothing else declares them: the same operand walk as elaboration's
+/// `collect_implicit_net_candidates` (xezim-core), which creates those nets
+/// before the instances of the scope are connected.
+fn collect_implicit_net_names(e: &Expression, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            out.insert(h.path[0].name.name.clone());
+        }
+        ExprKind::Unary { operand, .. } => collect_implicit_net_names(operand, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_implicit_net_names(left, out);
+            collect_implicit_net_names(right, out);
+        }
+        ExprKind::Paren(inner) => collect_implicit_net_names(inner, out),
+        ExprKind::Concatenation(parts) => {
+            for p in parts {
+                collect_implicit_net_names(p, out);
+            }
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_implicit_net_names(condition, out);
+            collect_implicit_net_names(then_expr, out);
+            collect_implicit_net_names(else_expr, out);
+        }
+        _ => {}
+    }
+}
+
 /// §23.3.2.2/§23.3.2.4: an implicit `.name` connection and a `.*` wildcard
 /// connection each require a same-named signal to exist in the instantiating
 /// scope. Flags a `.name` / `.*` port with no matching signal.
 fn check_implicit_ports(
     ports: &PortList,
     items: &[ModuleItem],
+    allow_implicit_nets: bool,
     port_map: &HashMap<String, HashSet<String>>,
     errs: &mut Vec<String>,
 ) {
-    let Some(scope) = collect_scope_names(ports, items) else {
+    let has_implicit_or_wildcard = items.iter().any(|it| {
+        let ModuleItem::ModuleInstantiation(inst) = it else {
+            return false;
+        };
+        inst.instances.iter().any(|instance| {
+            instance.connections.iter().any(|conn| {
+                matches!(
+                    conn,
+                    xezim_core::ast::decl::PortConnection::Wildcard
+                        | xezim_core::ast::decl::PortConnection::Named {
+                            expr: None,
+                            implicit: true,
+                            ..
+                        }
+                )
+            })
+        })
+    });
+    if !has_implicit_or_wildcard {
+        return;
+    }
+    let Some(scope) = collect_scope_names(ports, items, allow_implicit_nets) else {
         return;
     };
     for it in items {
@@ -2648,12 +3074,7 @@ fn check_implicit_ports(
             let explicit: HashSet<String> = instance
                 .connections
                 .iter()
-                .filter_map(|c| match c {
-                    xezim_core::ast::decl::PortConnection::Named { name, .. } => {
-                        Some(name.name.clone())
-                    }
-                    _ => None,
-                })
+                .filter_map(|c| c.named_port().map(|name| name.name.clone()))
                 .collect();
             for conn in &instance.connections {
                 match conn {
@@ -3103,7 +3524,7 @@ fn check_pattern_counts(
             let Some(Expression {
                 kind: ExprKind::AssignmentPattern(pat),
                 ..
-            }) = &v.init
+            }) = v.init.as_deref()
             else {
                 continue;
             };
@@ -3261,10 +3682,10 @@ fn check_select_depth(items: &[ModuleItem], errs: &mut Vec<String>) {
                 }
             }
             ModuleItem::NetDeclaration(d) => {
-                exprs.extend(d.declarators.iter().filter_map(|v| v.init.as_ref()))
+                exprs.extend(d.declarators.iter().filter_map(|v| v.init.as_deref()))
             }
             ModuleItem::DataDeclaration(d) => {
-                exprs.extend(d.declarators.iter().filter_map(|v| v.init.as_ref()))
+                exprs.extend(d.declarators.iter().filter_map(|v| v.init.as_deref()))
             }
             ModuleItem::InitialConstruct(i) => stmts.push(&i.stmt),
             ModuleItem::AlwaysConstruct(a) => stmts.push(&a.stmt),
@@ -3417,24 +3838,43 @@ fn check_port_actuals(defs: &[&SourceDefinition], items: &[ModuleItem], errs: &m
         let (by_pos, by_name) = port_directions(tp, titems);
         for inst in &mi.instances {
             for (i, c) in inst.connections.iter().enumerate() {
-                let (dir, actual, port) = match c {
+                let (dir, bad, port) = match c {
                     PortConnection::Ordered(Some(e)) => {
-                        (by_pos.get(i).copied().flatten(), e, format!("#{}", i + 1))
+                        let dir = by_pos.get(i).copied().flatten();
+                        let bad = match dir {
+                            Some(PortDirection::Output) => !assignable(e),
+                            Some(PortDirection::Inout) => {
+                                !assignable(e)
+                                    || root(e).is_some_and(|r| vars.contains(r) && !ports.contains(r))
+                            }
+                            _ => false,
+                        };
+                        (dir, bad, format!("#{}", i + 1))
                     }
                     PortConnection::Named {
                         name,
                         expr: Some(e),
                         ..
-                    } => (by_name.get(&name.name).copied(), e, name.name.clone()),
-                    _ => continue,
-                };
-                let bad = match dir {
-                    Some(PortDirection::Output) => !assignable(actual),
-                    Some(PortDirection::Inout) => {
-                        !assignable(actual)
-                            || root(actual).is_some_and(|r| vars.contains(r) && !ports.contains(r))
+                    } => {
+                        let dir = by_name.get(&name.name).copied();
+                        let bad = match dir {
+                            Some(PortDirection::Output) => !assignable(e),
+                            Some(PortDirection::Inout) => {
+                                !assignable(e)
+                                    || root(e).is_some_and(|r| vars.contains(r) && !ports.contains(r))
+                            }
+                            _ => false,
+                        };
+                        (dir, bad, name.name.clone())
                     }
-                    _ => false,
+                    PortConnection::NamedIdent { name, actual, .. } => {
+                        let dir = by_name.get(&name.name).copied();
+                        let bad = matches!(dir, Some(PortDirection::Inout))
+                            && vars.contains(actual.name.as_str())
+                            && !ports.contains(actual.name.as_str());
+                        (dir, bad, name.name.clone())
+                    }
+                    _ => continue,
                 };
                 if bad {
                     errs.push(format!(
@@ -4408,19 +4848,25 @@ fn check_nettype_partial_drivers(
     fn nets_in(
         items: &[ModuleItem],
         is_nettype: &dyn Fn(&DataType) -> bool,
-        out: &mut HashSet<String>,
+        out: &mut HashMap<String, usize>,
     ) {
         for it in items {
             match it {
-                ModuleItem::DataDeclaration(d) if is_nettype(&d.data_type) => {
-                    out.extend(d.declarators.iter().map(|x| x.name.name.clone()))
-                }
-                ModuleItem::NetDeclaration(d) if is_nettype(&d.data_type) => {
-                    out.extend(d.declarators.iter().map(|x| x.name.name.clone()))
-                }
-                ModuleItem::PortDeclaration(d) if is_nettype(&d.data_type) => {
-                    out.extend(d.declarators.iter().map(|x| x.name.name.clone()))
-                }
+                ModuleItem::DataDeclaration(d) if is_nettype(&d.data_type) => out.extend(
+                    d.declarators
+                        .iter()
+                        .map(|x| (x.name.name.clone(), x.dimensions.len())),
+                ),
+                ModuleItem::NetDeclaration(d) if is_nettype(&d.data_type) => out.extend(
+                    d.declarators
+                        .iter()
+                        .map(|x| (x.name.name.clone(), x.dimensions.len())),
+                ),
+                ModuleItem::PortDeclaration(d) if is_nettype(&d.data_type) => out.extend(
+                    d.declarators
+                        .iter()
+                        .map(|x| (x.name.name.clone(), x.dimensions.len())),
+                ),
                 ModuleItem::GenerateRegion(g) => nets_in(&g.items, is_nettype, out),
                 ModuleItem::GenerateIf(g) => {
                     for (_, its) in &g.branches {
@@ -4432,32 +4878,42 @@ fn check_nettype_partial_drivers(
             }
         }
     }
-    /// The nettype net a target selects into, if it does.
-    fn partial_target(e: &Expression, nets: &HashSet<String>) -> Option<String> {
-        let root_net = |x: &Expression| match &x.kind {
-            ExprKind::Ident(h) if h.root.is_none() && nets.contains(&h.path[0].name.name) => {
-                Some(h.path[0].name.name.clone())
-            }
-            _ => None,
-        };
+    /// §10.3: consume unpacked indices before testing whether this LHS
+    /// selects into the data type of an individual atomic net.
+    fn partial_target(
+        e: &Expression,
+        nets: &HashMap<String, usize>,
+        indices: usize,
+        selects_inside_value: bool,
+    ) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(h) if h.root.is_none() && !h.path.is_empty() => {
-                let n = &h.path[0].name.name;
-                (nets.contains(n) && (h.path.len() > 1 || !h.path[0].selects.is_empty()))
-                    .then(|| n.clone())
+            ExprKind::Ident(h) if h.root.is_none() => {
+                let root = h.path.first()?;
+                let rank = *nets.get(&root.name.name)?;
+                let partial = h.path.len() > 1
+                    || selects_inside_value
+                    || indices + root.selects.len() > rank
+                    || root
+                        .selects
+                        .iter()
+                        .any(|s| matches!(s.kind, ExprKind::RangeSelect { .. }));
+                partial.then(|| root.name.name.clone())
             }
-            ExprKind::MemberAccess { expr, .. }
-            | ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. } => {
-                root_net(expr).or_else(|| partial_target(expr, nets))
+            ExprKind::Index { expr, .. } => {
+                partial_target(expr, nets, indices + 1, selects_inside_value)
             }
-            ExprKind::Concatenation(xs) => xs.iter().find_map(|x| partial_target(x, nets)),
+            ExprKind::MemberAccess { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                partial_target(expr, nets, indices, true)
+            }
+            ExprKind::Concatenation(xs) => {
+                xs.iter().find_map(|x| partial_target(x, nets, 0, false))
+            }
             _ => None,
         }
     }
     fn walk(
         items: &[ModuleItem],
-        nets: &HashSet<String>,
+        nets: &HashMap<String, usize>,
         elab: &ElaboratedModule,
         errs: &mut Vec<String>,
     ) {
@@ -4465,7 +4921,7 @@ fn check_nettype_partial_drivers(
             match it {
                 ModuleItem::ContinuousAssign(ca) => {
                     for (l, _) in &ca.assignments {
-                        if let Some(n) = partial_target(l, nets) {
+                        if let Some(n) = partial_target(l, nets, 0, false) {
                             let at = xezim_core::elaborate::span_location(elab, l.span)
                                 .map(|a| format!(" (at {a})"))
                                 .unwrap_or_default();
@@ -4495,11 +4951,11 @@ fn check_nettype_partial_drivers(
             SourceDefinition::Program(m) => (&m.ports, &m.items),
             _ => continue,
         };
-        let mut nets = HashSet::new();
+        let mut nets = HashMap::new();
         if let PortList::Ansi(ps) = ports {
             for p in ps {
                 if p.data_type.as_ref().is_some_and(|dt| is_nettype(dt)) {
-                    nets.insert(p.name.name.clone());
+                    nets.insert(p.name.name.clone(), p.dimensions.len());
                 }
             }
         }
@@ -4653,6 +5109,7 @@ fn collect_stmt_exprs<'a>(st: &'a Statement, f: &mut dyn FnMut(&'a Expression)) 
 /// visible through either import; referencing it without a local declaration
 /// or an explicit import is an error.
 fn check_wildcard_import_conflicts(
+    scope: &str,
     ports: &PortList,
     params: &[xezim_core::ast::decl::ParameterDeclaration],
     items: &[ModuleItem],
@@ -4668,7 +5125,7 @@ fn check_wildcard_import_conflicts(
     let mut uniq: Vec<&str> = wild.clone();
     uniq.sort();
     uniq.dedup();
-    for p in uniq {
+    for &p in &uniq {
         for n in pkgs.get(p).into_iter().flatten() {
             *count.entry(n.as_str()).or_default() += 1;
         }
@@ -4704,6 +5161,7 @@ fn check_wildcard_import_conflicts(
         for_each_expr(e, &mut |x| {
             if let ExprKind::Ident(h) = &x.kind
                 && h.path.len() == 1
+                && h.root.is_none()
                 && ambiguous(&h.path[0].name.name)
                 && !locals.contains(&h.path[0].name.name)
             {
@@ -4714,9 +5172,15 @@ fn check_wildcard_import_conflicts(
     hits.sort();
     hits.dedup();
     for n in hits {
+        let packages = uniq
+            .iter()
+            .filter(|p| pkgs.get(**p).is_some_and(|names| names.contains(&n)))
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         errs.push(format!(
-            "'{n}' is declared by more than one wildcard-imported package, so it is not \
-             visible here (LRM 1800-2017 §26.3)"
+            "'{n}' is declared by more than one wildcard-imported package ({packages}), so it is not \
+             visible in scope '{scope}' (IEEE 1800-2023 §26.3)"
         ));
     }
 }
@@ -5320,7 +5784,11 @@ fn check_cont_assign_rhs_names(
             }
         }
     }
-    if !is_top {
+    if !is_top
+        || !items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::ContinuousAssign(_)))
+    {
         return;
     }
     let mut names = HashSet::new();
@@ -5347,6 +5815,9 @@ fn check_cont_assign_rhs_names(
                         xezim_core::ast::decl::PortConnection::Ordered(Some(e))
                         | xezim_core::ast::decl::PortConnection::Named { expr: Some(e), .. } => {
                             bare(e, &mut implied)
+                        }
+                        xezim_core::ast::decl::PortConnection::NamedIdent { actual, .. } => {
+                            implied.push(actual.name.clone());
                         }
                         _ => {}
                     }
@@ -5873,8 +6344,8 @@ impl<'a> UndeclaredTypeFinder<'a> {
                 }
                 self.stmt(body);
             }
+            StatementKind::ForeachTail(ft) => self.stmt(&ft.body),
             StatementKind::Foreach { body, .. }
-            | StatementKind::ForeachTail { body, .. }
             | StatementKind::While { body, .. }
             | StatementKind::DoWhile { body, .. }
             | StatementKind::Repeat { body, .. }

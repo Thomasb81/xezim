@@ -734,6 +734,7 @@ impl Simulator {
         // `dist` geometry memoized under a stable constraint-item pointer.
         self.dist_geometry_memo.borrow_mut().clear();
         self.push_local_frame(HashMap::default());
+        self.local_iface_aliases.push(None);
         self.method_local_base.push(self.local_stack.len() - 1);
         let scopes = std::mem::take(&mut self.constraint_scopes);
         // §18.5.9: a sub-object's solve extends the chain of the call that
@@ -773,6 +774,7 @@ impl Simulator {
         }
         self.constraint_scopes = scopes;
         self.method_local_base.pop();
+        self.local_iface_aliases.pop();
         self.pop_local_frame();
         r
     }
@@ -875,7 +877,7 @@ impl Simulator {
                     let enum_t = class_def
                         .properties
                         .get(prop)
-                        .and_then(|sig| sig.type_name.clone())
+                        .and_then(|sig| sig.type_name.as_deref().cloned())
                         .filter(|tn| self.module.enum_members.contains_key(tn));
                     // A member typed by a class (a handle, or a collection of
                     // handles) holds object references, not random values.
@@ -960,7 +962,7 @@ impl Simulator {
                             }
                         }
                         if let Some(tn) = &sig.type_name {
-                            prop_type_names.insert(prop.clone(), tn.clone());
+                            prop_type_names.insert(prop.clone(), tn.to_string());
                             // §7.4.1: the DECLARED type keeps the packed
                             // dimensions written before the declarator
                             // (`cand_t [0:2] a`); the type name alone is one
@@ -1001,7 +1003,13 @@ impl Simulator {
                         continue;
                     }
                     if seen_constraint_names.insert(con_name.clone()) {
-                        let mut con = con.clone();
+                        // A working copy of this call's own: the class's
+                        // block is shared between the copies of the class
+                        // (one per instance of its module, §8.3), while
+                        // `constraint_scopes` keys a block by where its
+                        // items are stored and the solver memoizes names
+                        // and widths in them.
+                        let mut con = ClassConstraint::clone(con);
                         // §18.5.9: an item that reads a rand variable of an
                         // enclosing object of this call through a handle
                         // back to it (`item.addr`) constrains that object's
@@ -1191,22 +1199,50 @@ impl Simulator {
                         continue;
                     };
                     let is_randc = matches!(rq, crate::ast::types::RandQualifier::Randc);
-                    let w = resolve_type_width(
-                        &m.data_type,
-                        Some(&self.module.parameters),
-                        Some(&self.module.typedefs),
-                    )
-                    .max(1);
+                    let w = self
+                        .declared_packed_type(&m.data_type)
+                        .map(|(_, _, w)| w)
+                        .unwrap_or_else(|| {
+                            resolve_type_width(
+                                &m.data_type,
+                                Some(&self.module.parameters),
+                                Some(&self.module.typedefs),
+                            )
+                        })
+                        .max(1);
                     let et = self.struct_member_enum_key(&m.data_type);
                     let signed = super::elaborate::is_type_signed_resolved(
                         &m.data_type,
                         &self.module.typedef_types,
                     );
                     for d in &m.declarators {
+                        // §18.4: a class handle is never drawn as a value;
+                        // drawing one overwrote the object reference.
+                        if let DataType::TypeReference { name, .. } = &m.data_type
+                            && self.module.classes.contains_key(&name.name.name)
+                        {
+                            continue;
+                        }
                         if signed {
                             unpacked_agg_signed.insert(format!("{}.{}", prop, d.name.name));
                         }
-                        members.push((d.name.name.clone(), w, is_randc, et.clone()));
+                        // §18.4: a fixed unpacked member contributes each
+                        // element's cell; the aggregate itself has no value.
+                        let indices = self.member_elem_indices(&d.dimensions);
+                        if let Some(indices) = indices {
+                            for tuple in indices {
+                                let mut name = d.name.name.clone();
+                                for i in tuple {
+                                    name.push_str(&format!("[{i}]"));
+                                }
+                                if signed {
+                                    unpacked_agg_signed.insert(format!("{prop}.{name}"));
+                                }
+                                members.push((name, w, is_randc, et.clone()));
+                            }
+                        } else {
+                            members.push((d.name.name.clone(), w, is_randc, et.clone()));
+                        }
                     }
                 }
                 unpacked_agg_props.push((prop.clone(), members));
@@ -1240,6 +1276,24 @@ impl Simulator {
         // `class_context_stack`; without pushing it the call fell through to the
         // "unknown name" path and silently yielded 0.
         self.class_context_stack.push(Some(class_name.clone()));
+        // §18.5.8.1: a `foreach` over an array of fixed declared shape that
+        // the solvers do not model as written (`g.item` of a packed-struct
+        // property, a row of a 2-D array, an omitted loop variable) iterates
+        // a known index set whatever the array's random values: unroll it
+        // here, before either solver extracts its constraints.
+        for con in &mut constraints {
+            self.expand_fixed_foreach_items(&mut con.items, false);
+        }
+        let expanded_inline: Option<Vec<ConstraintItem>> = inline
+            .iter()
+            .any(|it| self.expand_fixed_foreach(it, false).is_some())
+            .then(|| {
+                let mut items = inline.to_vec();
+                self.expand_fixed_foreach_items(&mut items, false);
+                items
+            });
+        let inline: &[ConstraintItem] = expanded_inline.as_deref().unwrap_or(inline);
+
         let mut has_post = self.class_has_method(&class_name, "post_randomize");
         let deferred_entry_len = self.rand_post_deferred.len();
         // §18.6.2: every randomized child waits for the enclosing solve.
@@ -1297,6 +1351,8 @@ impl Simulator {
                     backup.insert(n.clone(), v.clone());
                 }
             }
+            // §18.13.3, §18.15: draw from `cur_rng()`, the object's own
+            // stream once it is seeded, so `srandom()` repeats the sequence.
             for _ in 0..256 {
                 if !self.take_randomize_budget(handle, &class_name, &constraints, &rand_colls) {
                     break;
@@ -1312,11 +1368,11 @@ impl Simulator {
                         if members.is_empty() {
                             Value::zero(*width)
                         } else {
-                            let i = self.rng.gen_range(0..members.len());
+                            let i = self.cur_rng().gen_range(0..members.len());
                             Value::from_u64(members[i].1, *width)
                         }
                     } else if *width <= 64 {
-                        Value::from_u64(self.rng.r#gen(), *width)
+                        Value::from_u64(self.cur_rng().r#gen(), *width)
                     } else {
                         // A `rand` property wider than 64 bits (a packed
                         // multi-dimensional array such as `u7_t [4:0][1:0]`)
@@ -1325,7 +1381,7 @@ impl Simulator {
                         let mut acc = Value::zero(*width);
                         let mut bit = 0u32;
                         while bit < *width {
-                            let chunk: u64 = self.rng.r#gen();
+                            let chunk: u64 = self.cur_rng().r#gen();
                             let n = (*width - bit).min(64);
                             for k in 0..n {
                                 if (chunk >> k) & 1 == 1 {
@@ -1453,6 +1509,20 @@ impl Simulator {
                     .then(|| (c.prop.clone(), tn))
             })
             .collect();
+        // §18.4: a `rand` class-handle member of a rand unpacked-struct
+        // property (`rand struct { rand C h; } r;`) names an object that is
+        // randomized with this one. It is solved first, under its own
+        // constraints and the items of this solve that read only its members
+        // (`r.h.k == 5`, §18.5.9); this object's solve then reads its
+        // members as state.
+        if self.randomize_subset.is_none() && self.randomize_depth < 8 {
+            for (p, _) in &unpacked_agg_props {
+                for (key, sub) in self.struct_rand_handle_members(handle, p) {
+                    let pushed = self.pushdown_items(&key, &constraints);
+                    self.randomize_nested_with(sub, &pushed);
+                }
+            }
+        }
         // §18.5.4/§18.5.10: a set whose DISTRIBUTION the per-variable trials
         // below cannot honour (see `rand_order_sensitive`) goes to the joint
         // solver first; the trials stay the fallback.
@@ -1734,24 +1804,26 @@ impl Simulator {
                     let v = if *is_randc {
                         let domain = self.randc_domain(&key, *w, et.as_deref(), None);
                         if domain.is_empty() {
-                            Value::from_u64(self.rng.r#gen::<u64>(), *w)
+                            Value::from_u64(self.cur_rng().r#gen::<u64>(), *w)
                         } else {
                             let pick = self.pick_randc(handle, &key, &domain);
                             Value::from_u64(pick, *w)
                         }
-                    } else if let Some(members) = et
+                    } else if let Some(n) = et
                         .as_ref()
                         .and_then(|t| self.module.enum_members.get(t.as_str()))
+                        .map(|members| members.len())
                     {
-                        let n = members.len();
                         if n == 0 {
                             Value::zero(*w)
                         } else {
-                            let mv = members[self.rng.gen_range(0..n)].1;
-                            Value::from_u64(mv, *w)
+                            // §18.15: draw from the object's own stream.
+                            let i = self.cur_rng().gen_range(0..n);
+                            let t = et.as_deref().unwrap_or_default();
+                            Value::from_u64(self.module.enum_members[t][i].1, *w)
                         }
                     } else if *w <= 64 {
-                        Value::from_u64(self.rng.r#gen::<u64>(), *w)
+                        Value::from_u64(self.cur_rng().r#gen::<u64>(), *w)
                     } else {
                         Value::zero(*w)
                     };
@@ -1948,7 +2020,7 @@ impl Simulator {
             // must land the target INSIDE its declared range, not just satisfy
             // the one item they are looking at (§18.5.12 — the constraint set is
             // solved as a whole).
-            self.rand_ranges = prop_allowed_ranges.clone();
+            self.replace_rand_ranges(prop_allowed_ranges.clone());
 
             // Second pass: identify equality "assignments"
             let mut assignments: HashMap<String, Expression> = HashMap::default();
@@ -2487,7 +2559,7 @@ impl Simulator {
                     let rank = if con.name.name == "__inline__" {
                         (0, usize::MAX, ii)
                     } else {
-                        (constraint_depth[bi], con.span.start, ii)
+                        (constraint_depth[bi], con.span.start as usize, ii)
                     };
                     let wins = match soft_rank.get(&v) {
                         None => true,
@@ -4259,16 +4331,19 @@ impl Simulator {
                 }
                 let (lo, hi) = self.inst_fixed_bounds(cdef, handle, prop, (lo, hi));
                 let scoped = format!("{}#{}", handle, prop);
-                self.module.arrays.insert(scoped.clone(), (lo, hi, w));
+                class_metadata!(self.module.arrays, insert(scoped.clone(), (lo, hi, w)));
                 // §6.8: x for a 4-state element type.
                 let fill = self.class_bound_array_fill(cdef, handle, prop, w);
                 let su = self
                     .class_prop_struct(handle, prop)
                     .filter(|su| Self::spreads_member_wise(su));
+                let shared_width = self.widths.specialize_fixed(&scoped, lo, hi, w);
                 for i in lo..=hi {
                     let en = format!("{}[{}]", scoped, i);
-                    self.signals.insert(en.clone(), fill.clone());
-                    self.widths.insert(en, w);
+                    if !shared_width {
+                        self.widths.insert(en.clone(), w);
+                    }
+                    self.signals.insert(en, fill.clone());
                     if let Some(su) = &su {
                         self.seed_class_struct_cells(handle, &format!("{}[{}]", prop, i), su);
                     }
@@ -4354,7 +4429,7 @@ impl Simulator {
             || ps
                 .type_name
                 .as_ref()
-                .is_some_and(|t| self.module.classes.contains_key(t))
+                .is_some_and(|t| self.module.classes.contains_key(t.as_str()))
             || cd.queue_properties.contains_key(prop)
             || cd.assoc_properties.contains_key(prop)
             || cd.array_properties.contains_key(prop)

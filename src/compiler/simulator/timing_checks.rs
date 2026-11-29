@@ -505,11 +505,14 @@ impl Simulator {
             entries.push(CombEntry {
                 item: CombItem::TimingCheck { idx: w },
                 cold: Box::new(CombEntryCold {
+                    rhs_time_scope: None,
                     scope_hint: None,
                     read_signal_ids: vec![watch.sig],
                     write_signal_ids: Vec::new(),
                     span: crate::ast::Span::dummy(),
                     cov: None,
+                    time0_effects: false,
+                    alias_t0_reads: None,
                 }),
                 has_unresolved_reads: false,
                 defer_at_time0: false,
@@ -544,6 +547,15 @@ impl Simulator {
             Some(old) => *old != self.signal_table[sig],
             None => self.signal_table[sig].raw_bits() != (watch.prev_v, watch.prev_x),
         }
+    }
+
+    pub(super) fn timing_watch_transition(&self, w: usize, sig: usize) -> u16 {
+        let watch = &self.timing_watches[w];
+        let old = watch.wide.as_ref().map_or_else(
+            || level(watch.prev_v, watch.prev_x, 0),
+            |value| value.get_bit_code(0).min(2),
+        );
+        timing_edge_bit(old, self.signal_table[sig].get_bit_code(0).min(2))
     }
 
     /// VPI `vpiTchk` objects: the number of timing checks.
@@ -788,16 +800,6 @@ impl Simulator {
             self.timing_watches[w].prev_v = cv;
             self.timing_watches[w].prev_x = cx;
         }
-        for k in 0..self.timing_watches[w].path_srcs.len() {
-            let slot = self.timing_watches[w].path_srcs[k];
-            let now = self.time;
-            if let Some(mp) = self.module_paths.as_mut() {
-                mp.stamp(slot, now);
-            }
-        }
-        if self.time == 0 {
-            return;
-        }
         let bit_levels = |sim: &Self, b: u32| -> (u8, u8) {
             match &old_wide {
                 Some(old) => (
@@ -808,6 +810,16 @@ impl Simulator {
             }
         };
         let (from, to) = bit_levels(self, 0);
+        for k in 0..self.timing_watches[w].path_srcs.len() {
+            let slot = self.timing_watches[w].path_srcs[k];
+            let now = self.time;
+            if let Some(mp) = self.module_paths.as_mut() {
+                mp.stamp(slot, now, timing_edge_bit(from, to));
+            }
+        }
+        if self.time == 0 {
+            return;
+        }
         if from != to {
             let t = (from * 3 + to) as usize;
             for k in 0..self.timing_watches[w].by_tr[t].len() {
@@ -958,6 +970,11 @@ impl Simulator {
         compiler.set_ast_fallback(false);
         compiler.set_pkg_enum_consts(&self.pkg_enum_consts);
         compiler.set_functions(&self.module.functions);
+        compiler.set_deferred_callables(
+            &self.module.deferred_function_bodies,
+            &self.module.deferred_task_bodies,
+            &self.module.packages,
+        );
         compiler.set_params(&self.module.parameters);
         compiler.set_param_leaf_idx(self.param_leaf_index());
         compiler.set_cast_widths(&self.cast_widths);

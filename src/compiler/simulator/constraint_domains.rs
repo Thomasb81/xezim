@@ -151,8 +151,8 @@ impl Simulator {
                 dimensions,
                 ..
             } if !dimensions.is_empty() => {
-                let spec_params = self.params_with_class_spec();
-                let params = spec_params.as_ref().unwrap_or(&self.module.parameters);
+                let spec_params = self.class_spec_value_params();
+                let params = self.spec_param_env(&spec_params);
                 let mut s = String::from(match kind {
                     V::Bit => "bit",
                     V::Logic => "logic",
@@ -165,8 +165,8 @@ impl Simulator {
                     let crate::ast::types::PackedDimension::Range { left, right, .. } = d else {
                         return None;
                     };
-                    let l = super::elaborate::const_eval_i64_with_params(left, Some(params))?;
-                    let r = super::elaborate::const_eval_i64_with_params(right, Some(params))?;
+                    let l = super::elaborate::const_eval_i64_with_params_env(left, Some(&params))?;
+                    let r = super::elaborate::const_eval_i64_with_params_env(right, Some(&params))?;
                     s.push_str(&format!("[{l}:{r}]"));
                 }
                 Some(s)
@@ -294,48 +294,87 @@ impl Simulator {
             return None;
         }
         // A typedef of the class (`typedef bit [W-1:0] vec_t;`) stands for
-        // the type it names.
+        // the type it names, and so does a class typedef of such a typedef
+        // (`typedef vec_t word_t;`, §6.18).
         let local;
+        let mut declaring_class = self.class_context_stack.last().cloned().flatten()?;
+        let is_class_typedef = matches!(dt, DataType::TypeReference { .. });
         let dt = match dt {
             DataType::TypeReference {
                 name, dimensions, ..
             } if dimensions.is_empty() && !name.has_scope() => {
-                let ctx = self.class_context_stack.last().cloned().flatten()?;
-                local = self.class_local_typedef(&ctx, &name.name.name)?.clone();
+                let (mut owner, mut target) =
+                    self.class_local_typedef_decl(&declaring_class, &name.name.name)?;
+                for _ in 0..16 {
+                    let DataType::TypeReference {
+                        name, dimensions, ..
+                    } = target
+                    else {
+                        break;
+                    };
+                    if !dimensions.is_empty() || name.has_scope() {
+                        break;
+                    }
+                    match self.class_local_typedef_decl(owner, &name.name.name) {
+                        Some((next_owner, next)) => {
+                            owner = next_owner;
+                            target = next;
+                        }
+                        None => break,
+                    }
+                }
+                declaring_class = owner.to_string();
+                local = target.clone();
                 &local
             }
             _ => dt,
         };
-        let dims = match dt {
+        let (dims, packed_struct) = match dt {
             DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }
                 if !dimensions.is_empty() =>
             {
-                dimensions
+                (Some(dimensions), false)
             }
+            DataType::Struct(su) if su.packed => (None, true),
             _ => return None,
         };
         let range_ok = |d: &crate::ast::types::PackedDimension,
-                        p: Option<&HashMap<String, Value>>| match d {
+                        p: Option<&super::elaborate::ParamEnv>| match d {
             crate::ast::types::PackedDimension::Range { left, right, .. } => {
-                crate::elaborate::const_eval_i64_with_params(left, p).is_some()
-                    && crate::elaborate::const_eval_i64_with_params(right, p).is_some()
+                crate::elaborate::const_eval_i64_with_params_env(left, p).is_some()
+                    && crate::elaborate::const_eval_i64_with_params_env(right, p).is_some()
             }
             _ => true,
         };
-        // A literal range needs nothing here.
-        if dims.iter().all(|d| range_ok(d, None)) {
-            return None;
+        // §6.18, §8.13: the class's typedef target can already have its
+        // bounds folded in the declaring class. Falling back to the bare
+        // design typedef loses that width when the bound was a class constant.
+        if let Some(dims) = dims
+            && dims.iter().all(|d| range_ok(d, None))
+        {
+            return is_class_typedef.then(|| resolve_type_width(dt, None, None));
         }
         let ctx = self.class_context_stack.last().cloned().flatten()?;
-        let spec = match &self.current_spec {
+        let mut spec = match &self.current_spec {
             Some((b, _)) if *b == ctx || self.class_extends(&ctx, b) => self.current_spec.clone(),
             _ => self.inherited_param_spec(&ctx),
         };
+        // §6.18/§8.25: an inherited typedef's dimensions use the
+        // declaring specialization, including an expression in extends.
+        if let Some((base, signature)) = &spec
+            && *base != declaring_class
+            && let Some(sig) = self.ancestor_spec(base, signature, &declaring_class)
+        {
+            spec = Some((declaring_class.clone(), sig));
+        }
         let saved = std::mem::replace(&mut self.current_spec, spec);
-        let from_spec = self.params_with_class_spec();
+        let from_spec = self.class_spec_value_params();
         self.current_spec = saved;
-        let mut m = from_spec.unwrap_or_else(|| self.module.parameters.clone());
-        let mut cur = Some(ctx);
+        // The class's own values, stacked on the design parameters rather
+        // than copied over them: this runs on every call of a method with
+        // such a formal.
+        let mut top = from_spec.unwrap_or_default();
+        let mut cur = Some(declaring_class);
         let mut guard = 0;
         while let Some(cn) = cur {
             guard += 1;
@@ -346,24 +385,32 @@ impl Simulator {
                 break;
             };
             for (pname, pdefault) in &cd.param_defaults {
-                if m.contains_key(pname) {
+                if top.contains_key(pname) || self.module.parameters.contains_key(pname) {
                     continue;
                 }
+                let env = super::elaborate::ParamEnv::Overlay {
+                    base: &self.module.parameters,
+                    top: &top,
+                };
                 if let Some(v) = pdefault
                     .as_ref()
-                    .and_then(|e| crate::elaborate::const_eval_i64_with_params(e, Some(&m)))
+                    .and_then(|e| crate::elaborate::const_eval_i64_with_params_env(e, Some(&env)))
                 {
-                    m.insert(pname.clone(), Value::from_u64(v as u64, 32));
+                    top.insert(pname.clone(), Value::from_u64(v as u64, 32));
                 }
             }
             cur = cd.extends.clone();
         }
-        if !dims.iter().all(|d| range_ok(d, Some(&m))) {
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        if !packed_struct && let Some(dims) = dims && !dims.iter().all(|d| range_ok(d, Some(&env))) {
             return None;
         }
-        Some(crate::elaborate::resolve_type_width(
+        Some(crate::elaborate::resolve_type_width_env(
             dt,
-            Some(&m),
+            Some(&env),
             Some(&self.module.typedefs),
         ))
         .filter(|w| *w > 0)
@@ -1320,6 +1367,13 @@ impl Simulator {
 
     /// Exact-signed membership test used by every `inside`/`dist` solve path.
     pub(super) fn value_in_ranges(&mut self, val: &Value, ranges: &[ConstraintRange]) -> bool {
+        if val.is_real {
+            let value = val.to_f64();
+            return ranges.iter().any(|range| {
+                self.eval_real_constraint_range(range)
+                    .is_some_and(|(lo, hi)| (lo..=hi).contains(&value))
+            });
+        }
         let (rs, items_ws) = self.cons_ranges_i128_typed(ranges, val.width, val.is_signed);
         let Some(raw) = val.to_u64() else {
             return false;
@@ -1361,6 +1415,52 @@ impl Simulator {
     ) -> Option<Value> {
         let choices = self.cons_ranges_for_target(ranges, width, signed);
         self.pick_i128_range(&choices, width, signed)
+    }
+
+    fn eval_real_constraint_range(&mut self, range: &ConstraintRange) -> Option<(f64, f64)> {
+        match range {
+            ConstraintRange::Value(expr) => {
+                let value = self.eval_expr(expr);
+                Self::real_span_bounds(&value, &value)
+            }
+            ConstraintRange::Range { lo, hi } => {
+                let lo = self.eval_expr(lo);
+                let hi = self.eval_expr(hi);
+                Self::real_span_bounds(&lo, &hi)
+            }
+        }
+    }
+
+    fn pick_constraint_range(&mut self, ranges: &[ConstraintRange], target: &Value) -> Option<Value> {
+        if !target.is_real {
+            return self.pick_from_ranges(ranges, target.width.max(1), target.is_signed);
+        }
+        let spans: Vec<_> = ranges
+            .iter()
+            .filter_map(|r| self.eval_real_constraint_range(r))
+            .collect();
+        if spans.is_empty() {
+            return None;
+        }
+        let (lo, hi) = spans[rand::Rng::gen_range(self.cur_rng(), 0..spans.len())];
+        Some(self.draw_real_span(lo, hi))
+    }
+
+    fn pick_weighted_constraint_range(
+        &mut self,
+        key: (usize, String),
+        ranges: &[ConstraintRange],
+        weights: &[Option<crate::ast::decl::DistWeight>],
+        target: &Value,
+    ) -> Option<Value> {
+        if target.is_real {
+            return self.pick_real_dist_value(Some(key), ranges, weights);
+        }
+        let mut pick = self
+            .pick_dist_value(Some(key), ranges, weights)?
+            .resize(target.width.max(1));
+        pick.is_signed = target.is_signed;
+        Some(pick)
     }
 
     /// Uniformly pick a value from one of `choices` (an exact `[lo:hi]` list).
@@ -1674,7 +1774,8 @@ impl Simulator {
                 if let Some(sig) = class_def.properties.get(prop) {
                     return sig
                         .type_name
-                        .clone()
+                        .as_deref()
+                        .cloned()
                         .filter(|tn| self.module.enum_members.contains_key(tn));
                 }
                 cur = class_def.extends.clone();
@@ -2838,8 +2939,7 @@ impl Simulator {
                         if self.value_in_ranges(&cur, &cr) {
                             return false;
                         }
-                        let width = cur.width.max(1);
-                        if let Some(picked) = self.pick_from_ranges(&cr, width, cur.is_signed) {
+                        if let Some(picked) = self.pick_constraint_range(&cr, &cur) {
                             return self.set_prop_if_changed(handle, &v, picked);
                         }
                     } else if let Some(t) = self.rand_agg_member_target(inner, rand_set) {
@@ -2852,8 +2952,7 @@ impl Simulator {
                         if self.value_in_ranges(&cur, &cr) {
                             return false;
                         }
-                        let width = cur.width.max(1);
-                        if let Some(picked) = self.pick_from_ranges(&cr, width, cur.is_signed) {
+                        if let Some(picked) = self.pick_constraint_range(&cr, &cur) {
                             return self.set_rand_member(&t, picked);
                         }
                     }
@@ -2885,7 +2984,6 @@ impl Simulator {
                         if self.dist_picked_once.contains(&key) {
                             return false;
                         }
-                        let width = cur.width.max(1);
                         // §18.5.4/§5.7.1: a dist item's value comes from an
                         // unsized decimal literal, which is SIGNED. Narrowed to
                         // the target's width that flipped an MSB-set value
@@ -2894,14 +2992,12 @@ impl Simulator {
                         // retried until a low value was drawn — so a `dist`
                         // never produced its upper values. The pick takes the
                         // TARGET's signedness, not the literal's.
-                        let signed = cur.is_signed;
-                        let picked = self
-                            .pick_dist_value(Some(key.clone()), range, dist_weights)
-                            .map(|p| {
-                                let mut p = p.resize(width);
-                                p.is_signed = signed;
-                                p
-                            });
+                        let picked = self.pick_weighted_constraint_range(
+                            key.clone(),
+                            range,
+                            dist_weights,
+                            &cur,
+                        );
                         if let Some(p) = picked {
                             self.dist_picked_once.insert(key);
                             self.note_dist_dealt(expr, range, &p);
@@ -2912,8 +3008,7 @@ impl Simulator {
                     if self.value_in_ranges(&cur, range) {
                         return false;
                     }
-                    let width = cur.width.max(1);
-                    let picked = self.pick_from_ranges(range, width, cur.is_signed);
+                    let picked = self.pick_constraint_range(range, &cur);
                     if let Some(p) = picked {
                         return self.set_prop_if_changed(handle, &v, p);
                     }
@@ -2926,19 +3021,17 @@ impl Simulator {
                     let Some(cur) = self.read_rand_member(&t) else {
                         return false;
                     };
-                    let width = cur.width.max(1);
                     if *is_dist && !dist_weights.is_empty() {
                         let key = (handle, Self::rand_member_key(expr));
                         if self.dist_picked_once.contains(&key) {
                             return false;
                         }
-                        let picked = self
-                            .pick_dist_value(Some(key.clone()), range, dist_weights)
-                            .map(|p| {
-                                let mut p = p.resize(width);
-                                p.is_signed = cur.is_signed;
-                                p
-                            });
+                        let picked = self.pick_weighted_constraint_range(
+                            key.clone(),
+                            range,
+                            dist_weights,
+                            &cur,
+                        );
                         if let Some(p) = picked {
                             self.dist_picked_once.insert(key);
                             self.note_dist_dealt(expr, range, &p);
@@ -2949,7 +3042,7 @@ impl Simulator {
                     if self.value_in_ranges(&cur, range) {
                         return false;
                     }
-                    if let Some(p) = self.pick_from_ranges(range, width, cur.is_signed) {
+                    if let Some(p) = self.pick_constraint_range(range, &cur) {
                         return self.set_rand_member(&t, p);
                     }
                 }
@@ -4504,8 +4597,8 @@ impl Simulator {
                     let item_key = (
                         handle,
                         item as *const ConstraintItem as usize,
-                        span.start,
-                        span.end,
+                        span.start as usize,
+                        span.end as usize,
                         cr.len(),
                     );
                     self.pick_dist_value_memoized(item_key, Some(key), &cr, &dw)
@@ -5236,6 +5329,10 @@ impl Simulator {
         props: &[String],
         constraints: &[ClassConstraint],
     ) {
+        for name in self.rand_elem_ranges.keys() {
+            self.class_metadata_keys
+                .forget(super::heap_gc::ClassMetadataField::RandElemRanges, name);
+        }
         self.rand_elem_ranges.clear();
         for p in props {
             let mut out = Vec::new();
@@ -5245,7 +5342,7 @@ impl Simulator {
                 }
             }
             if !out.is_empty() {
-                self.rand_elem_ranges.insert(p.clone(), out);
+                class_metadata!(self.rand_elem_ranges, insert(p.clone(), out));
             }
         }
     }
